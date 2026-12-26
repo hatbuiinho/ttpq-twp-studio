@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1254 1254" role="img" aria-labelledby="title desc">
+  <title id="title">TTPQ Studio</title>
+  <desc id="desc">A lotus bud above an open book whose page edges echo a Vietnamese temple roof.</desc>
+  <defs>
+    <path id="lotus-petal" d="M480 436C514 441 548 454 560 486C551 514 553 543 573 567C594 591 614 607 620 648C600 598 558 584 523 558C486 531 469 492 480 436Z"/>
+    <path id="book-half" d="M626 801C619 760 567 741 517 733C437 719 346 726 268 755L334 627C445 623 541 648 614 751C573 650 452 612 334 609C273 607 229 573 257 532L262 526C251 578 356 582 450 495C444 559 485 577 535 610C600 651 626 680 626 801Z"/>
+  </defs>
+  <path fill="#122B23" d="M0 0h1254v1254H0z"/>
+  <g fill="#DDB771" transform="translate(0 64)">
+    <path d="M627 325C607 350 572 376 561 412C554 433 557 453 565 471C584 433 611 418 627 395C643 418 670 433 689 471C697 453 700 433 693 412C682 376 647 350 627 325Z"/>
+    <use href="#lotus-petal"/>
+    <use href="#lotus-petal" transform="translate(1254 0) scale(-1 1)"/>
+    <use href="#book-half"/>
+    <use href="#book-half" transform="translate(1254 0) scale(-1 1)"/>
+  </g>
+</svg>
