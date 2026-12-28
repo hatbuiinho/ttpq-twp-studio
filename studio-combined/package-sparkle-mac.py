@@ -46,7 +46,7 @@ def main():
         "CFBundleDisplayName": name,
         "CFBundleIdentifier": "local.ttpq.studio.updatertrial" if args.trial else "local.ttpq.studio",
         "CFBundleExecutable": executable,
-        "CFBundleIconFile": "TTPQStudio",
+        "CFBundleIconFile": "TTPQStudio.icns",
         "CFBundlePackageType": "APPL",
         "CFBundleShortVersionString": args.version,
         "CFBundleVersion": str(args.build),

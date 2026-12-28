@@ -1,1 +1,5 @@
+101 ICON "assets/ttpq-studio-logo.ico"
+
+#ifdef TTPQ_MANIFEST_RESOURCE
 1 24 "windows.manifest"
+#endif

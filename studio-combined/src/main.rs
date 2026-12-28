@@ -927,8 +927,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("PASS: {pages} IDML pages opened; frame {} created and undone in the editor session", result["id"]);
         return Ok(());
     }
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/ttpq-studio-logo.png"))?;
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1320.0, 860.0]).with_min_inner_size([730.0, 500.0]).with_title("TTPQ Studio"),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1320.0, 860.0])
+            .with_min_inner_size([730.0, 500.0])
+            .with_title("TTPQ Studio")
+            .with_icon(icon),
         #[cfg(target_os = "macos")]
         event_loop_builder: Some(Box::new(|builder| {
             use winit::platform::macos::EventLoopBuilderExtMacOS as _;
@@ -968,6 +973,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             editor_services::install(&mut editor.services);
             editor.set_updates_managed(Some("TTPQ Studio"));
             editor.install_native_framework(&ctx.egui_ctx, ctx);
+            photo_workspace::install_cursor_restore(&ctx.egui_ctx);
             let workspace = Workspace::Layout;
             #[cfg(all(debug_assertions, target_os = "macos"))]
             let workspace = if saved.as_ref().is_some_and(|session| session.editing_photo) {

@@ -25,6 +25,7 @@ def main():
     package_id = "TTPQStudioUpdaterTrial" if args.trial else "TTPQStudio"
     title = "TTPQ Studio Updater Trial" if args.trial else "TTPQ Studio"
     executable = "ttpq-studio-spike.exe"
+    icon = Path(__file__).resolve().parent / "assets" / "ttpq-studio-logo.ico"
     args.output.mkdir(parents=True, exist_ok=True)
     if any(args.output.iterdir()):
         parser.error("Use an empty release directory")
@@ -49,6 +50,7 @@ def main():
         subprocess.run([
             *command, "pack", "--packId", package_id, "--packTitle", title,
             "--packVersion", args.version, "--packDir", payload, "--mainExe", executable,
+            "--icon", icon,
             "--runtime", "win-x64", "--channel", "win-x64", "--delta", "None",
             "--outputDir", args.output,
         ], check=True)
