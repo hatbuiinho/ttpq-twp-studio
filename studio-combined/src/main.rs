@@ -958,7 +958,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("PASS: {pages} IDML pages opened; frame {} created and undone in the editor session", result["id"]);
         return Ok(());
     }
-    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/ttpq-studio-logo.png"))?;
+    #[cfg(target_os = "macos")]
+    let icon_png = include_bytes!("../assets/ttpq-studio-dock-icon.png");
+    #[cfg(not(target_os = "macos"))]
+    let icon_png = include_bytes!("../assets/ttpq-studio-logo.png");
+    let icon = eframe::icon_data::from_png_bytes(icon_png)?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1320.0, 860.0])

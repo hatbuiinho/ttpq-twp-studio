@@ -16,6 +16,23 @@ def run(*command):
     subprocess.run(command, check=True)
 
 
+def install_dock_icon(resources, staging):
+    source = Path(__file__).resolve().parent / "assets" / "ttpq-studio-dock-icon.png"
+    iconset = staging / "TTPQStudio.iconset"
+    iconset.mkdir()
+    # Keep Finder's bundle icon and eframe's runtime icon on the same artwork.
+    for points in (16, 32, 128, 256, 512):
+        for scale, suffix in ((1, ""), (2, "@2x")):
+            pixels = str(points * scale)
+            target = iconset / f"icon_{points}x{points}{suffix}.png"
+            subprocess.run(
+                ["sips", "-z", pixels, pixels, source, "--out", target],
+                stdout=subprocess.DEVNULL,
+                check=True,
+            )
+    run("iconutil", "-c", "icns", iconset, "-o", resources / "TTPQStudio.icns")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
@@ -94,11 +111,12 @@ def main():
         run("strip", "-S", binary)
         resources = contents / "Resources"
         resources.mkdir()
-        names = ["ASSETS.md", "LICENSE-APACHE", "LICENSE-MIT", "NOTICE", "TTPQStudio.icns", "licenses"]
+        names = ["ASSETS.md", "LICENSE-APACHE", "LICENSE-MIT", "NOTICE", "licenses"]
         if args.include_bundled_skills:
             names.append("skills")
         for name in names:
             run("ditto", args.resources / name, resources / name)
+        install_dock_icon(resources, Path(directory))
         run("ditto", args.sparkle / "Sparkle.framework", frameworks / "Sparkle.framework")
         run("ditto", args.sparkle / "LICENSE", contents / "Resources" / "Sparkle-LICENSE")
         (contents / "Info.plist").write_bytes(plistlib.dumps(metadata))
