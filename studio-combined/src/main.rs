@@ -189,10 +189,10 @@ impl eframe::App for Studio {
                 viewer.handle_wheel(ctx, &mut raw.events);
             }
         }
-        if self.show_home || self.workspace == Workspace::Photo {
-            photo_workspace::refresh_inactive_layout_input(ctx);
+        if self.show_home || self.pdf.is_some() || self.chat.gallery_is_open() {
+            photo_workspace::prepare_studio_input(ctx);
+            return;
         }
-        if self.show_home { return; }
         match self.workspace {
             Workspace::Layout => self.editor.raw_input_hook(ctx, raw),
             Workspace::Photo => self.photo.raw_input_hook(ctx, raw),
@@ -1013,7 +1013,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             editor_services::install(&mut editor.services);
             editor.set_updates_managed(Some("TTPQ Studio"));
             editor.install_native_framework(&ctx.egui_ctx, ctx);
-            photo_workspace::install_cursor_restore(&ctx.egui_ctx);
             let workspace = Workspace::Layout;
             #[cfg(all(debug_assertions, target_os = "macos"))]
             let workspace = if saved.as_ref().is_some_and(|session| session.editing_photo) {

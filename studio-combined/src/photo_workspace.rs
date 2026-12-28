@@ -15,7 +15,14 @@ pub enum Workspace {
 
 pub fn new_photo(cc: &CreationContext<'_>) -> Box<PhotocraftApp> {
     let ctx = cc.egui_ctx.clone();
-    setup_photo_context(&ctx);
+    // Install the shared native runtime before DesignCraft registers its editor hooks.
+    use craft_photo::window::policy::{Backend, Decision, Desktop, Frame};
+    let decision = Decision { frame: Frame::Native, overridden: None, desktop: Desktop::detect(Backend::from_env()) };
+    let windows = Arc::new(craft_photo::window::system::SystemWindows);
+    let session = photocraft_engine::Session::new();
+    PhotocraftApp::setup_window_with_preferences(
+        &ctx, Default::default(), decision, None, &session.prefs().interface, windows,
+    );
     let wake_ctx = ctx.clone();
     let (files, file_panels) = craft_photo::dialogs::service::FileService::new(
         craft_photo::host::Wake::new(move || wake_ctx.request_repaint()),
@@ -91,7 +98,7 @@ pub fn new_photo(cc: &CreationContext<'_>) -> Box<PhotocraftApp> {
         open_url: Some(Box::new(craft_platform::open::open_external)),
         ..Default::default()
     };
-    let mut photo = PhotocraftApp::with_context(ctx.clone(), photocraft_engine::Session::new(), services);
+    let mut photo = PhotocraftApp::with_context(ctx.clone(), session, services);
     if let Some(render) = cc.wgpu_render_state.clone() {
         let adapter = render.adapter.get_info();
         photocraft_ui_egui::texel_guard::install(&ctx, &adapter);
@@ -106,59 +113,10 @@ pub fn new_photo(cc: &CreationContext<'_>) -> Box<PhotocraftApp> {
     photo
 }
 
-fn setup_photo_context(ctx: &egui::Context) {
-    PhotocraftApp::setup_context(ctx, Default::default());
-    ctx.add_plugin(PhotoCursorCapture);
-}
-
-// Both runtime versions finalize the shared egui cursor output. Preserve PhotoCraft's
-// bitmap across DesignCraft's reset, while honoring any system cursor DesignCraft chose.
-struct PhotoCursorCapture;
-
-impl egui::Plugin for PhotoCursorCapture {
-    fn debug_name(&self) -> &'static str {
-        "studio.capture_photo_cursor"
-    }
-
-    fn on_end_pass(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx();
-        let id = egui::Id::unique(("studio-photo-cursor", ctx.viewport_id()));
-        if let Some(image) = ctx.output(|output| output.cursor_image.clone()) {
-            ctx.data_mut(|data| data.insert_temp(id, Some(image)));
-        }
-    }
-}
-
-struct PhotoCursorRestore;
-
-impl egui::Plugin for PhotoCursorRestore {
-    fn debug_name(&self) -> &'static str {
-        "studio.restore_photo_cursor"
-    }
-
-    fn on_end_pass(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx();
-        let id = egui::Id::unique(("studio-photo-cursor", ctx.viewport_id()));
-        let image = ctx.data_mut(|data| data.remove_temp::<Option<egui::CustomCursorImage>>(id).flatten());
-        if let Some(image) = image {
-            ctx.output_mut(|output| {
-                if output.cursor_icon == egui::CursorIcon::Crosshair && output.cursor_image.is_none() {
-                    output.cursor_image = Some(image);
-                }
-            });
-        }
-    }
-}
-
-pub fn install_cursor_restore(ctx: &egui::Context) {
-    ctx.add_plugin(PhotoCursorRestore);
-}
-
-pub fn refresh_inactive_layout_input(ctx: &egui::Context) {
-    use craft_layout_ui::runtime::{env::{RootEnv, Scale}, frame::{FrameInput, set_input}};
-
-    // DesignCraft's runtime still sees input on the shared context. Refresh its native
-    // button snapshot so lost-release recovery cannot end a live PhotoCraft drag.
+pub fn prepare_studio_input(ctx: &egui::Context) {
+    // Home, gallery and PDF use egui directly. Keep window state current without
+    // routing this input to an editor's commands.
+    use craft_photo::ui::runtime::{env::{RootEnv, Scale}, frame::{FrameInput, set_input}};
     let mut root = RootEnv::default();
     root.scale = Scale::new(ctx.zoom_factor());
     set_input(ctx, FrameInput::new(root));
@@ -190,11 +148,10 @@ mod tests {
         use serde_json::json;
 
         let ctx = egui::Context::default();
-        setup_photo_context(&ctx);
+        PhotocraftApp::setup_context(&ctx, Default::default());
         let mut photo = PhotocraftApp::with_context(ctx.clone(), photocraft_engine::Session::new(), Services::default());
         let mut layout = DesignApp::new(designcraft_engine::Session::new(), Default::default());
         layout.install_framework(&ctx);
-        install_cursor_restore(&ctx);
         configure_context(Workspace::Photo, &ctx, &layout);
 
         photo.run("file.new", json!({"width": 400, "height": 300})).unwrap();
@@ -240,19 +197,23 @@ mod tests {
     }
 
     #[test]
-    fn photo_drag_survives_the_layout_runtime_between_press_and_release() {
-        use craft_layout_ui::runtime::{env::RootEnv, frame::{FrameInput, set_input}};
-        use craft_layout_window::system::{FakeSystem, HeldButtons};
+    fn switching_from_layout_to_photo_preserves_complete_drags() {
+        use craft_photo::window::{policy::{Backend, Decision, Desktop, Frame}, system::{FakeSystem, HeldButtons}};
         use photocraft_ui_egui::{Tool, canvas::{CanvasHost, active_view, canvas_view}};
         use serde_json::json;
 
         let ctx = egui::Context::default();
-        setup_photo_context(&ctx);
         let mouse = Arc::new(FakeSystem::default());
         mouse.set_buttons_held(Some(HeldButtons::NONE));
-        craft_layout_ui::install(&ctx, craft_layout_ui::InstallSpec::new(Default::default(), mouse.clone())).unwrap();
-        install_cursor_restore(&ctx);
-        let mut photo = PhotocraftApp::with_context(ctx.clone(), photocraft_engine::Session::new(), Services::default());
+        let session = photocraft_engine::Session::new();
+        let decision = Decision { frame: Frame::Native, overridden: None, desktop: Desktop::detect(Backend::default()) };
+        PhotocraftApp::setup_window_with_preferences(
+            &ctx, Default::default(), decision, None, &session.prefs().interface, mouse.clone(),
+        );
+        let mut photo = PhotocraftApp::with_context(ctx.clone(), session, Services::default());
+        let mut layout = DesignApp::new(designcraft_engine::Session::new(), Default::default());
+        layout.install_framework(&ctx);
+
         photo.run("file.new", json!({"width": 400, "height": 300})).unwrap();
         photo.sync_views();
         photo.ui.views[0].zoom = 1.0;
@@ -260,14 +221,16 @@ mod tests {
         photo.ui.views[0].clear_pending();
         photo.ui.tool = Tool::RectMarquee;
 
-        // DesignCraft last observed the released button, before switching to PhotoCraft.
-        set_input(&ctx, FrameInput::new(RootEnv::default()));
+        configure_context(Workspace::Layout, &ctx, &layout);
+        let mut input = egui::RawInput::default();
+        layout.raw_input_hook(&ctx, &mut input);
+        let _ = ctx.run_ui(input, |_| {});
+        configure_context(Workspace::Photo, &ctx, &layout);
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
         let mut time = 0.0;
         let mut draw = |photo: &mut PhotocraftApp, events| {
             time += 1.0 / 60.0;
             let mut input = egui::RawInput { screen_rect: Some(rect), time: Some(time), events, ..Default::default() };
-            refresh_inactive_layout_input(&ctx);
             eframe::App::raw_input_hook(photo, &ctx, &mut input);
             let view = photo.ui.views[0].clone();
             let _ = ctx.run_ui(input, |ui| {
