@@ -1,0 +1,122 @@
+[
+  {
+    "kind": "Pdf",
+    "name": "PDF document",
+    "uti": "com.adobe.pdf",
+    "extensions": [
+      "pdf"
+    ]
+  },
+  {
+    "kind": "Layout",
+    "name": "InDesign Markup document",
+    "uti": "com.adobe.indesign-markup",
+    "extensions": [
+      "idml"
+    ],
+    "imported": "public.data"
+  },
+  {
+    "kind": "Layout",
+    "name": "DesignCraft document",
+    "uti": "ai.storyteller.designcraft.document",
+    "extensions": [
+      "dcraft",
+      "designcraft"
+    ],
+    "imported": "public.data"
+  },
+  {
+    "kind": "Photo",
+    "name": "Photoshop document",
+    "uti": "com.adobe.photoshop-image",
+    "extensions": [
+      "psd"
+    ]
+  },
+  {
+    "kind": "Photo",
+    "name": "Photoshop large document",
+    "uti": "com.adobe.photoshop-large-image",
+    "extensions": [
+      "psb"
+    ],
+    "imported": "public.image"
+  },
+  {
+    "kind": "Photo",
+    "name": "PhotoCraft document",
+    "uti": "ai.storyteller.photocraft.document",
+    "extensions": [
+      "pcraft"
+    ],
+    "imported": "public.data"
+  },
+  {
+    "kind": "Photo",
+    "name": "PNG image",
+    "uti": "public.png",
+    "extensions": [
+      "png"
+    ]
+  },
+  {
+    "kind": "Photo",
+    "name": "JPEG image",
+    "uti": "public.jpeg",
+    "extensions": [
+      "jpg",
+      "jpeg"
+    ]
+  },
+  {
+    "kind": "Photo",
+    "name": "TIFF image",
+    "uti": "public.tiff",
+    "extensions": [
+      "tif",
+      "tiff"
+    ]
+  },
+  {
+    "kind": "Photo",
+    "name": "WebP image",
+    "uti": "org.webmproject.webp",
+    "extensions": [
+      "webp"
+    ]
+  },
+  {
+    "kind": "Photo",
+    "name": "GIF image",
+    "uti": "com.compuserve.gif",
+    "extensions": [
+      "gif"
+    ]
+  },
+  {
+    "kind": "Photo",
+    "name": "BMP image",
+    "uti": "com.microsoft.bmp",
+    "extensions": [
+      "bmp"
+    ]
+  },
+  {
+    "kind": "Photo",
+    "name": "SVG image",
+    "uti": "public.svg-image",
+    "extensions": [
+      "svg"
+    ]
+  },
+  {
+    "kind": "Photo",
+    "name": "OpenRaster image",
+    "uti": "ai.storyteller.photocraft.ora",
+    "extensions": [
+      "ora"
+    ],
+    "imported": "public.image"
+  }
+]

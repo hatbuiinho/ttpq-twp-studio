@@ -488,6 +488,8 @@ pub struct Chat {
     settings_open: bool,
     settings_tab: SettingsTab,
     settings_status: String,
+    codex_installer: crate::codex_cli::Installer,
+    codex_restart_pending: bool,
     memory_draft: Option<MemoryPreferences>,
     skill_draft: Option<(PathBuf, String, String)>,
     confirm_logout: Option<bool>,
@@ -562,6 +564,7 @@ impl Default for Chat {
             activity: Activity::default(),
             last_status: None,
             prefs, settings_open:false, settings_tab:SettingsTab::Volume, settings_status, memory_draft:None, skill_draft:None,
+            codex_installer: Default::default(), codex_restart_pending: false,
             confirm_logout:None, account:Value::Null, chatgpt_identity:None, identity_lookup:None,
             identity_status:String::new(), signed_out:false, offer_login:false, login_prompt:false, login_id:None, login_url:None, login_started:None, browser_result:None, models:Vec::new(),
             limits:Value::Null, account_usage:Value::Null, usage_status:String::new(),
@@ -584,6 +587,13 @@ impl Drop for Chat {
 
 impl Chat {
     pub fn connect(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        if let Err(error) = crate::agent::codex_executable() {
+            if self.codex_installer.running() || self.codex_installer.start(ctx, true) {
+                self.status.clone_from(&self.codex_installer.status);
+                return Ok(());
+            }
+            return Err(error.to_string());
+        }
         self.models.clear();
         self.clear_identity();
         self.skill_ready = false;
@@ -1525,6 +1535,25 @@ impl Chat {
     }
 
     pub fn tick(&mut self, editor: &mut DesignApp, ctx: &egui::Context) {
+        if let Some(result) = self.codex_installer.poll() {
+            match result {
+                Ok(_) => {
+                    self.codex_restart_pending = crate::agent::codex_executable().ok().is_some_and(|path| {
+                        self.agent.as_ref().is_none_or(|agent| agent.executable != path)
+                    });
+                }
+                Err(_) if self.agent.is_none() => self.status.clone_from(&self.codex_installer.status),
+                Err(_) => {}
+            }
+        }
+        if self.codex_restart_pending && self.dispatching.is_none() && self.can_switch_project() {
+            self.codex_restart_pending = false;
+            let signed_out = self.signed_out;
+            self.disconnect(String::new());
+            self.connect_at_startup(ctx);
+            self.signed_out = signed_out;
+            if signed_out { self.offer_login = false; }
+        }
         if let Some(result) = self.trash_result.as_ref().and_then(|receiver| receiver.try_recv().ok()) {
             self.trash_result = None;
             self.gallery_status = result;
@@ -5179,6 +5208,33 @@ impl Chat {
     }
 
     fn account_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, doc: Option<Document>, busy: bool) {
+        if crate::codex_cli::target().is_some() {
+            ui.heading("Codex CLI");
+            if let Some(path) = crate::agent::codex_executable_override() {
+                ui.label(format!("Đang dùng Codex tùy chỉnh: {}", path.display()));
+            } else {
+                let managed = crate::codex_cli::installed();
+                if let Some((version, _)) = &managed {
+                    ui.label(format!("Bản do Studio quản lý: {version}"));
+                } else if crate::agent::codex_executable().is_ok() {
+                    ui.label("Đang dùng Codex CLI có sẵn trên máy.");
+                }
+                let label = if managed.is_some() { "Kiểm tra và cập nhật Codex CLI" } else { "Cài Codex CLI cho Studio" };
+                if ui.add_enabled(!self.codex_installer.running(), egui::Button::new(label)).clicked() {
+                    self.codex_installer.start(ctx, false);
+                }
+            }
+            if !self.codex_installer.status.is_empty() {
+                ui.small(self.codex_installer.display_status());
+                if self.codex_installer.running() {
+                    ctx.request_repaint_after(Duration::from_millis(300));
+                }
+            }
+            if self.codex_restart_pending {
+                ui.small("Studio sẽ dùng bản mới sau khi lượt chat hoàn tất.");
+            }
+            ui.separator();
+        }
         match self.connection {
             Connection::Offline => {
                 if ui.button("Kết nối Codex").clicked() && let Err(error) = self.connect(ctx) { self.disconnect(error); }

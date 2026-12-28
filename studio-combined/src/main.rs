@@ -2,6 +2,8 @@ mod agent;
 mod approval;
 mod upload;
 mod folder_access;
+mod document_open;
+mod codex_cli;
 mod bridge;
 mod chat;
 mod chat_files;
@@ -53,6 +55,8 @@ use photo_workspace::Workspace;
 use serde_json::{json, Value};
 
 struct Studio {
+    #[cfg(target_os = "macos")]
+    open_events: fmv_macos_events::Inbox,
     editor: DesignApp,
     photo: Box<photocraft_ui_egui::PhotocraftApp>,
     workspace: Workspace,
@@ -118,6 +122,13 @@ fn frame_exists(editor: &mut DesignApp, id: &Value) -> Result<bool, String> {
 
 impl eframe::App for Studio {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        #[cfg(target_os = "macos")]
+        for event in self.open_events.drain() {
+            match event {
+                fmv_macos_events::Event::Open(paths) => self.open_external_files(paths, ctx),
+                fmv_macos_events::Event::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            }
+        }
         if ctx.input(|input| input.viewport().close_requested()) {
             #[cfg(all(debug_assertions, target_os = "macos"))]
             if self.dev_reload.as_ref().is_some_and(|dev| dev.requested) {
@@ -579,11 +590,21 @@ impl Studio {
         }
     }
 
+    fn open_external_files(&mut self, paths: Vec<std::path::PathBuf>, ctx: &egui::Context) {
+        let errors: Vec<_> = paths.into_iter()
+            .filter_map(|path| document_open::classify(path).and_then(|file| self.open_studio_file(file, ctx)).err())
+            .collect();
+        if !errors.is_empty() {
+            self.workspace_error = Some(errors.join(" · "));
+        }
+    }
+
     fn open_studio_file(&mut self, file: home::RecentFile, ctx: &egui::Context) -> Result<(), String> {
         use home::FileKind;
         let path = std::path::absolute(file.path).map_err(|error| error.to_string())?;
         if !path.is_file() { return Err(format!("Không tìm thấy tệp {}.", path.display())); }
         if file.kind == FileKind::Pdf {
+            self.chat.close_gallery();
             self.remember_file(file.kind, &path);
             self.pdf = Some(pdf_viewer::Viewer::open(path, ctx));
             return Ok(());
@@ -800,7 +821,12 @@ fn restore_dev_documents(
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "windows")]
-    velopack::VelopackApp::build().set_auto_apply_on_startup(false).run();
+    velopack::VelopackApp::build()
+        .set_auto_apply_on_startup(false)
+        .on_after_install_fast_callback(|_| document_open::windows::update(false))
+        .on_after_update_fast_callback(|_| document_open::windows::update(false))
+        .on_before_uninstall_fast_callback(|_| document_open::windows::update(true))
+        .run();
     let mut args = std::env::args().skip(1).peekable();
     if args.next_if_eq("--pdf-smoke").is_some() {
         let path = std::path::PathBuf::from(args.next().ok_or("Expected a PDF")?);
@@ -885,17 +911,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut editor = DesignApp::new(Session::new(), services);
     let initialized = start.elapsed();
     let open_start = Instant::now();
+    let mut external_files = Vec::new();
     let mut pdf_path = None;
-    if let Some(path) = args.next() {
-        let path = std::path::PathBuf::from(path);
-        if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pdf")) {
-            pdf_path = Some(path);
-        } else {
-            editor.run("file.open", json!({"path": path}))?;
+    if bench || smoke || capture.is_some() {
+        if let Some(path) = args.next() {
+            let path = std::path::PathBuf::from(path);
+            if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pdf")) {
+                pdf_path = Some(path);
+            } else {
+                editor.run("file.open", json!({"path": path}))?;
+            }
         }
-    }
-    if capture_example && pdf_path.is_none() {
-        pdf_path = args.next().map(std::path::PathBuf::from);
+        if capture_example && pdf_path.is_none() {
+            pdf_path = args.next().map(std::path::PathBuf::from);
+        }
+    } else {
+        external_files.extend(args.map(std::path::PathBuf::from));
     }
     if bench {
         let opened = open_start.elapsed();
@@ -941,6 +972,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })),
         ..Default::default()
     };
+    #[cfg(target_os = "macos")]
+    let (_open_registration, open_events) = fmv_macos_events::Registration::install();
     eframe::run_native(
         "TTPQ Studio",
         options,
@@ -1018,7 +1051,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some((kind, path)) = &seen_file {
                 if let Err(error) = recent_files.remember(*kind, path) { eprintln!("TTPQ Studio: {error}"); }
             }
-            Ok(Box::new(Studio {
+            #[cfg(target_os = "macos")]
+            open_events.set_wake({
+                let ctx = ctx.egui_ctx.clone();
+                move || ctx.request_repaint()
+            });
+            let mut studio = Studio {
+                #[cfg(target_os = "macos")]
+                open_events,
                 editor,
                 photo,
                 workspace,
@@ -1053,7 +1093,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 screenshot_tx,
                 screenshot_rx,
                 image_actions,
-            }))
+            };
+            studio.open_external_files(external_files, &ctx.egui_ctx);
+            Ok(Box::new(studio))
         }),
     )?;
     Ok(())

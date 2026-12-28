@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+import json
 from pathlib import Path
 import plistlib
 import re
@@ -60,6 +61,20 @@ def main():
         "SURequireFeedBundleIdentifier": True,
         "SUSignedFeedFailureExpirationInterval": 0,
     }
+    document_types = json.loads((Path(__file__).parent / "assets" / "document-types.json").read_text())
+    metadata["CFBundleDocumentTypes"] = [
+        {"CFBundleTypeName": entry["name"],
+         "CFBundleTypeRole": "Viewer" if entry["kind"] == "Pdf" else "Editor",
+         "LSHandlerRank": "Alternate",
+         "LSItemContentTypes": [entry["uti"]]}
+        for entry in document_types
+    ]
+    metadata["UTImportedTypeDeclarations"] = [
+        {"UTTypeIdentifier": entry["uti"], "UTTypeDescription": entry["name"],
+         "UTTypeConformsTo": [entry["imported"]],
+         "UTTypeTagSpecification": {"public.filename-extension": entry["extensions"]}}
+        for entry in document_types if "imported" in entry
+    ]
     if local_trial:
         metadata["NSAppTransportSecurity"] = {"NSAllowsLocalNetworking": True}
 

@@ -32,11 +32,17 @@ tempfile = "3"
 url = "2"
 base64 = "0.22"
 percent-encoding = "2"
+flate2 = "1"
+semver = "1"
+sha2 = "0.10"
+tar = { version = "0.4", default-features = false }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.7", features = ["fs"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+fmv-macos-events = "=0.1.0"
 block2 = "0.6"
 egui = { version = "0.37", default-features = false }
 muda = { version = "0.21", default-features = false }
@@ -46,6 +52,8 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSGeometry"] }
 
 [target.'cfg(windows)'.dependencies]
+windows-registry = "0.6.1"
+windows-sys = { version = "0.61", features = ["Win32_UI_Shell"] }
 velopack = "=1.2.161"
 uds_windows = "1.2"
 dunce = "1"

@@ -18,6 +18,7 @@ pub enum Event {
 }
 
 pub struct Agent {
+    pub executable: PathBuf,
     pub bridge: Bridge,
     child: Child,
     input: ChildStdin,
@@ -38,6 +39,7 @@ impl Agent {
             .args(["-c", "mcp_servers.ttpq_designcraft.tools.inspect_selection.approval_mode=approve"])
             .args(["-c", "mcp_servers.ttpq_designcraft.tools.read_workflow_reference.approval_mode=approve"])
             .args(["-c", "mcp_servers.ttpq_designcraft.tools.replace_selected_image.approval_mode=approve"]);
+        let executable = PathBuf::from(cmd.get_program());
         let mut child = cmd.spawn()?;
         let input = child.stdin.take().ok_or_else(|| io::Error::other("Missing Codex stdin"))?;
         let output = child.stdout.take().ok_or_else(|| io::Error::other("Missing Codex stdout"))?;
@@ -53,7 +55,7 @@ impl Agent {
             let _ = sender.send(Event::Disconnected);
             repaint.request_repaint();
         });
-        Ok(Self { bridge, child, input, events })
+        Ok(Self { executable, bridge, child, input, events })
     }
 
     pub fn send(&mut self, message: Value) -> io::Result<()> {
@@ -172,10 +174,13 @@ fn query_chatgpt_identity(cwd: &Path) -> Result<Option<ChatGptIdentity>, String>
     result
 }
 
-fn codex_executable() -> io::Result<PathBuf> {
+pub(crate) fn codex_executable() -> io::Result<PathBuf> {
     let mut candidates = Vec::new();
-    if let Some(path) = std::env::var_os("TTPQ_CODEX_BIN") {
-        candidates.push(PathBuf::from(path));
+    if let Some(path) = codex_executable_override() {
+        return Ok(path);
+    }
+    if let Some((_, path)) = crate::codex_cli::installed() {
+        return Ok(path);
     }
     let name = if cfg!(windows) { "codex.exe" } else { "codex" };
     if let Some(path) = std::env::var_os("PATH") {
@@ -187,6 +192,10 @@ fn codex_executable() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Không tìm thấy Codex CLI."))
 }
 
+pub(crate) fn codex_executable_override() -> Option<PathBuf> {
+    std::env::var_os("TTPQ_CODEX_BIN").map(PathBuf::from)
+        .filter(|path| path.is_absolute() && path.is_file())
+}
 
 #[cfg(test)]
 mod tests {
