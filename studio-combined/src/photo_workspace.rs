@@ -122,6 +122,18 @@ pub fn prepare_studio_input(ctx: &egui::Context) {
     set_input(ctx, FrameInput::new(root));
 }
 
+pub fn reset_editor_input(ctx: &egui::Context) {
+    // The shared command cache compares revisions within one editor. Pass through an
+    // empty catalog before another editor supplies its unrelated generation and state.
+    let _ = craft_photo::ui::runtime::frame::take_output(ctx);
+    ctx.memory_mut(|memory| {
+        if let Some(focused) = memory.focused() {
+            memory.surrender_focus(focused);
+        }
+    });
+    prepare_studio_input(ctx);
+}
+
 pub fn configure_context(workspace: Workspace, ctx: &egui::Context, editor: &DesignApp) {
     configure_pointer_moves(workspace, ctx);
     match workspace {

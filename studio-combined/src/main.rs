@@ -41,6 +41,7 @@ mod dev_reload;
 mod designcraft_clipboard;
 
 #[cfg(target_os = "macos")]
+#[allow(dead_code, reason = "Studio uses the embedded menu installer")]
 #[path = "../../upstream/apps/designcraft/src/native_menu.rs"]
 mod designcraft_native_menu;
 #[cfg(target_os = "macos")]
@@ -60,6 +61,7 @@ struct Studio {
     editor: DesignApp,
     photo: Box<photocraft_ui_egui::PhotocraftApp>,
     workspace: Workspace,
+    input_workspace: Option<Workspace>,
     show_home: bool,
     recent_files: home::RecentFiles,
     projects: projects::Manager,
@@ -189,13 +191,16 @@ impl eframe::App for Studio {
                 viewer.handle_wheel(ctx, &mut raw.events);
             }
         }
-        if self.show_home || self.pdf.is_some() || self.chat.gallery_is_open() {
-            photo_workspace::prepare_studio_input(ctx);
-            return;
+        let input_workspace = (!self.show_home && self.pdf.is_none() && !self.chat.gallery_is_open())
+            .then_some(self.workspace);
+        if self.input_workspace != input_workspace {
+            photo_workspace::reset_editor_input(ctx);
+            self.input_workspace = input_workspace;
         }
-        match self.workspace {
-            Workspace::Layout => self.editor.raw_input_hook(ctx, raw),
-            Workspace::Photo => self.photo.raw_input_hook(ctx, raw),
+        match input_workspace {
+            Some(Workspace::Layout) => self.editor.raw_input_hook(ctx, raw),
+            Some(Workspace::Photo) => self.photo.raw_input_hook(ctx, raw),
+            None => photo_workspace::prepare_studio_input(ctx),
         }
     }
 
@@ -297,30 +302,59 @@ impl eframe::App for Studio {
         }
         #[cfg(all(debug_assertions, target_os = "macos"))]
         if ctx.current_pass_index() == 0 && let Some(stage) = self.combined_smoke {
+            ctx.request_repaint();
             match stage {
                 0 => {
                     mac_menu::verify_layout_menu().unwrap();
-                    mac_menu::choose_workspace(2, 3).unwrap();
+                    mac_menu::choose_editor_command("DesignCraft", "About DesignCraft").unwrap();
                     self.combined_smoke = Some(1);
                 }
-                1 if self.workspace == Workspace::Photo && next_workspace == self.workspace => {
-                    mac_menu::verify_photo_menu().unwrap();
-                    assert!(self.photo.session.active().is_some());
-                    mac_menu::choose_workspace(3, 2).unwrap();
+                1 => {
+                    assert!(self.editor.ui.about, "DesignCraft did not receive its native menu action");
+                    self.editor.ui.about = false;
+                    mac_menu::choose_workspace(2, 3).unwrap();
                     self.combined_smoke = Some(2);
                 }
-                2 if self.workspace == Workspace::Layout && next_workspace == self.workspace => {
-                    mac_menu::verify_layout_menu().unwrap();
-                    mac_menu::choose_workspace(2, 1).unwrap();
+                2 if self.workspace == Workspace::Photo && next_workspace == self.workspace => {
+                    mac_menu::verify_photo_menu().unwrap();
+                    if self.photo.session.active().unwrap().doc.selection.is_some() {
+                        self.photo.run("select.deselect", json!({})).unwrap();
+                    }
+                    mac_menu::choose_editor_command("Select", "All").unwrap();
                     self.combined_smoke = Some(3);
                 }
-                3 if self.show_home && mac_menu::verify_workspace_selection(1).is_ok() => {
-                    mac_menu::choose_home_settings().unwrap();
-                    self.combined_smoke = Some(4);
-                }
+                3 | 5 => self.combined_smoke = Some(stage + 1),
                 4 => {
+                    assert!(self.photo.session.active().unwrap().doc.selection.is_some(),
+                        "PhotoCraft did not receive its native menu action");
+                    use craft_photo::{keymap::{Key, Mods}, ui::runtime::windows::WindowHost};
+                    WindowHost::of(&ctx).inject_key(egui::ViewportId::ROOT, Key::D, Mods::CMD, false);
+                    self.combined_smoke = Some(5);
+                }
+                6 => {
+                    assert!(self.photo.session.active().unwrap().doc.selection.is_none(),
+                        "PhotoCraft did not receive Cmd+D");
+                    mac_menu::choose_workspace(3, 2).unwrap();
+                    self.combined_smoke = Some(7);
+                }
+                7 if self.workspace == Workspace::Layout && next_workspace == self.workspace => {
+                    mac_menu::verify_layout_menu().unwrap();
+                    mac_menu::choose_editor_command("DesignCraft", "About DesignCraft").unwrap();
+                    self.combined_smoke = Some(8);
+                }
+                8 => {
+                    assert!(self.editor.ui.about, "DesignCraft did not regain its native menu actions");
+                    self.editor.ui.about = false;
+                    mac_menu::choose_workspace(2, 1).unwrap();
+                    self.combined_smoke = Some(9);
+                }
+                9 if self.show_home && mac_menu::verify_workspace_selection(1).is_ok() => {
+                    mac_menu::choose_home_settings().unwrap();
+                    self.combined_smoke = Some(10);
+                }
+                10 => {
                     assert!(self.chat.settings_are_open(), "AppKit Studio Settings did not reach the chat settings window");
-                    println!("PASS: PhotoCraft → DesignCraft → Home switched native menus, and the Home menu opened Studio Settings.");
+                    println!("PASS: Native menu actions reached both editors across workspace switches, Cmd+D reached PhotoCraft, and the Home menu opened Studio Settings.");
                     self.combined_smoke = None;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -447,6 +481,8 @@ impl eframe::App for Studio {
                     }
                 }
                 Workspace::Photo => {
+                    #[cfg(target_os = "macos")]
+                    let photo_menu_active = self.photo_menu.is_active();
                     let room = ui.available_rect_before_wrap();
                     ui.scope_builder(egui::UiBuilder::new().id_salt("studio_photo_host").max_rect(room), |child| {
                         child.set_clip_rect(child.clip_rect().intersect(room));
@@ -458,7 +494,7 @@ impl eframe::App for Studio {
                         self.photo_title = Some(title);
                     }
                     #[cfg(target_os = "macos")]
-                    if self.menu.is_some() {
+                    if photo_menu_active {
                         self.photo_menu.remember(&self.photo);
                         self.sync_workspace_menu(&ctx);
                     }
@@ -1068,6 +1104,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 editor,
                 photo,
                 workspace,
+                input_workspace: None,
                 show_home,
                 recent_files,
                 projects,

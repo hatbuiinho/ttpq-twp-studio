@@ -30,4 +30,7 @@ fi
 if ! git -C upstream apply --reverse --check "$PWD/upstream-craft-runtime.patch" >/dev/null 2>&1; then
     git -C upstream apply "$PWD/upstream-craft-runtime.patch"
 fi
+if ! git -C upstream apply --reverse --check "$PWD/upstream-native-menu.patch" >/dev/null 2>&1; then
+    git -C upstream apply "$PWD/upstream-native-menu.patch"
+fi
 checkout_upstream photocraft-upstream https://github.com/storytold/photocraft.git 25d9a58c068bbb9594c2d9cda7e066101e1ef653

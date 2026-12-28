@@ -1,0 +1,93 @@
+diff --git a/apps/designcraft/src/native_menu.rs b/apps/designcraft/src/native_menu.rs
+index 2327761..b2c0b16 100644
+--- a/apps/designcraft/src/native_menu.rs
++++ b/apps/designcraft/src/native_menu.rs
+@@ -21,5 +21,5 @@ pub struct NativeMenu {
+     _menu: Menu,
+     items: HashMap<String, (String, Value, Handle)>,
+-    events: Receiver<MenuEvent>,
++    events: Receiver<muda::MenuId>,
+     last_refresh: f64,
+     /// Whether the app was presenting at the last refresh: Presentation greys the editing items, so a change refreshes at once.
+@@ -72,5 +72,5 @@ impl NativeMenu {
+         let notify = app.native_action_notifier(ctx.clone());
+         MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+-            if tx.send(e).is_ok() {
++            if tx.send(e.id).is_ok() {
+                 notify();
+             }
+@@ -79,6 +79,15 @@ impl NativeMenu {
+     }
+
++    /// Embed the menu in a host that owns native event routing.
++    pub fn install_embedded(app: &mut DesignApp, events: Receiver<muda::MenuId>) -> Self {
++        Self::build_bar(app, events)
++    }
++
++    pub fn menu(&self) -> &Menu {
++        &self._menu
++    }
++
+     /// The menu bar for the current language and settings, fed by `events`.
+-    fn build_bar(app: &mut DesignApp, events: Receiver<MenuEvent>) -> Self {
++    fn build_bar(app: &mut DesignApp, events: Receiver<muda::MenuId>) -> Self {
+         let menu = Menu::new();
+         let mut items = HashMap::new();
+@@ -152,8 +161,8 @@ impl NativeMenu {
+
+     /// Put the current recent files at the top of File › Open Recent when they changed.
+-    fn refresh_recent(&mut self, app: &DesignApp) {
+-        let Some(r) = self.recent.as_mut() else { return };
++    fn refresh_recent(&mut self, app: &DesignApp) -> bool {
++        let Some(r) = self.recent.as_mut() else { return false };
+         if r.shown == app.session.prefs.recent_files {
+-            return;
++            return false;
+         }
+         for id in r.ids.drain(..) {
+@@ -185,11 +194,13 @@ impl NativeMenu {
+         }
+         r.shown = app.session.prefs.recent_files.clone();
++        true
+     }
+
+-    pub fn poll(&mut self, app: &mut DesignApp, ctx: &egui::Context) {
++    pub fn poll(&mut self, app: &mut DesignApp, ctx: &egui::Context) -> bool {
++        let mut rebuilt = false;
+         app.poll_native_actions(ctx, || {
+             loop {
+                 let ev = self.events.try_recv().ok()?;
+-                if let Some((cmd, params, _)) = self.items.get(ev.id.as_ref()) {
++                if let Some((cmd, params, _)) = self.items.get(ev.as_ref()) {
+                     return Some((cmd.clone(), params.clone()));
+                 }
+@@ -206,9 +217,10 @@ impl NativeMenu {
+             let events = std::mem::replace(&mut self.events, channel().1);
+             *self = Self::build_bar(app, events);
++            rebuilt = true;
+         }
+         let now = designcraft_ui_egui::now_ms();
+         let presenting = app.ui.screen_mode == designcraft_ui_egui::ScreenMode::Presentation;
+         if now - self.last_refresh < 250.0 && presenting == self.presenting {
+-            return;
++            return rebuilt;
+         }
+         self.last_refresh = now;
+@@ -219,9 +231,10 @@ impl NativeMenu {
+             let events = std::mem::replace(&mut self.events, channel().1);
+             *self = Self::build_bar(app, events);
++            rebuilt = true;
+             // The new items start enabled: the refresh below greys them as the app is now.
+             self.last_refresh = now;
+             self.presenting = presenting;
+         }
+-        self.refresh_recent(app);
++        rebuilt |= self.refresh_recent(app);
+         for (cmd, params, h) in self.items.values() {
+             let en = menus::native_menu_enabled(app, ctx, cmd);
+@@ -234,4 +247,5 @@ impl NativeMenu {
+             }
+         }
++        rebuilt
+     }
+ }

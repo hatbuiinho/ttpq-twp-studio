@@ -1,4 +1,4 @@
-//! Connect the desktop menu to the embedded DesignCraft session.
+//! Route AppKit menus to Studio and the active embedded editor.
 
 use designcraft_ui_egui::DesignApp;
 use eframe::egui;
@@ -136,22 +136,118 @@ fn activate_menu(host: &NSApplication, bar: &NSMenu) {
     }
 }
 
+struct DesignActions {
+    ids: std::cell::RefCell<Vec<muda::MenuId>>,
+    pending: std::sync::mpsc::Sender<muda::MenuId>,
+    wake: Box<dyn Fn() + Send + Sync>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "TtpqStudioDesignMenuTarget"]
+    #[ivars = DesignActions]
+    struct DesignMenuTarget;
+
+    impl DesignMenuTarget {
+        #[unsafe(method(chooseStudioDesignCommand:))]
+        fn choose(&self, item: &NSMenuItem) {
+            let Some(index) = item.tag().checked_neg().and_then(|tag| usize::try_from(tag - 1).ok()) else {
+                return;
+            };
+            let actions = self.ivars();
+            if let Some(id) = actions.ids.borrow().get(index)
+                && actions.pending.send(id.clone()).is_ok()
+            {
+                (actions.wake)();
+            }
+        }
+    }
+);
+
+/// Match the DesignCraft menu model to its attached AppKit items. AppKit and Studio can
+/// insert their own rows, so only match editor actions and submenus in model order.
+fn bind_design_items(
+    menu: &NSMenu,
+    items: Vec<muda::MenuItemKind>,
+    target: &DesignMenuTarget,
+    ids: &mut Vec<muda::MenuId>,
+) {
+    let mut rows = (0..menu.numberOfItems()).filter_map(|index| menu.itemAtIndex(index));
+    let action = sel!(chooseStudioDesignCommand:);
+    for item in items {
+        let (title, command, children) = match item {
+            muda::MenuItemKind::MenuItem(item) => (item.text(), Some(item.id().clone()), None),
+            muda::MenuItemKind::Check(item) => (item.text(), Some(item.id().clone()), None),
+            muda::MenuItemKind::Submenu(menu) => (menu.text(), None, Some(menu.items())),
+            _ => continue,
+        };
+        let title = NSString::from_str(&title);
+        let matches = |row: &NSMenuItem| {
+            row.title() == title && if command.is_some() {
+                row.action().is_some_and(|selector| selector == sel!(customAction:) || selector == action)
+            } else {
+                row.submenu().is_some()
+            }
+        };
+        // Keep the remaining rows available if AppKit omitted this model item.
+        let Some(offset) = rows.clone().position(|row| matches(&row)) else { continue };
+        let Some(row) = rows.nth(offset) else { continue };
+        if let Some(id) = command {
+            ids.push(id);
+            row.setTag(-(ids.len() as isize));
+            // SAFETY: the target is retained with the DesignCraft menu and accepts an NSMenuItem.
+            unsafe {
+                row.setAction(Some(action));
+                row.setTarget(Some(target));
+            }
+        } else if let (Some(submenu), Some(children)) = (row.submenu(), children) {
+            bind_design_items(&submenu, children, target, ids);
+        }
+    }
+}
+
+struct LayoutMenu {
+    native: NativeMenu,
+    target: Retained<DesignMenuTarget>,
+}
+
 #[derive(Default)]
 pub struct StudioMenu {
-    layout: Option<NativeMenu>,
-    bar: Option<Retained<NSMenu>>,
+    layout: Option<LayoutMenu>,
 }
 
 impl StudioMenu {
     pub fn poll(&mut self, editor: &mut DesignApp, ctx: &egui::Context) {
+        use muda::ContextMenu;
         let Some(thread) = MainThreadMarker::new() else { return };
         let host = NSApplication::sharedApplication(thread);
-        if let Some(saved) = &self.bar {
-            activate_menu(&host, saved);
+        let installed = self.layout.is_none();
+        let layout = self.layout.get_or_insert_with(|| {
+            let (pending, events) = std::sync::mpsc::channel();
+            let target = DesignMenuTarget::alloc(thread).set_ivars(DesignActions {
+                ids: Default::default(),
+                pending,
+                wake: editor.native_action_notifier(ctx.clone()),
+            });
+            // SAFETY: initialize the allocated object with its Rust fields in place.
+            let target = unsafe { msg_send![super(target), init] };
+            let native = NativeMenu::install_embedded(editor, events);
+            LayoutMenu { native, target }
+        });
+        // SAFETY: muda owns this NSMenu on the main thread and the borrow ends before poll.
+        if let Some(bar) = unsafe { layout.native.menu().ns_menu().cast::<NSMenu>().as_ref() } {
+            activate_menu(&host, bar);
         }
-        let menu = self.layout.get_or_insert_with(|| NativeMenu::install(editor, ctx));
-        menu.poll(editor, ctx);
-        self.bar = host.mainMenu();
+        let changed = layout.native.poll(editor, ctx);
+        if installed || changed {
+            // SAFETY: this is the bar of the current muda menu, including any rebuild by poll.
+            if let Some(bar) = unsafe { layout.native.menu().ns_menu().cast::<NSMenu>().as_ref() } {
+                let mut ids = layout.target.ivars().ids.borrow_mut();
+                ids.clear();
+                bind_design_items(bar, layout.native.menu().items(), &layout.target, &mut ids);
+            }
+        }
     }
 }
 
@@ -173,11 +269,17 @@ impl PhotoMenu {
         }
     }
 
+    pub fn is_active(&self) -> bool {
+        self.bar.as_ref().zip(MainThreadMarker::new()).is_some_and(|(bar, thread)| {
+            NSApplication::sharedApplication(thread).mainMenu().as_deref().is_some_and(|current| std::ptr::eq(current, &**bar))
+        })
+    }
+
     /// PhotoCraft's own UI can rebuild the native bar after drawing.
     pub fn remember(&mut self, editor: &photocraft_ui_egui::PhotocraftApp) {
         if editor.services.native_menu.is_some() && let Some(thread) = MainThreadMarker::new() {
             self.bar = NSApplication::sharedApplication(thread).mainMenu();
-            }
+        }
     }
 }
 
@@ -315,6 +417,20 @@ impl HomeMenu {
         activate_menu(&NSApplication::sharedApplication(thread), &home.bar);
         std::mem::take(&mut *home.target.ivars().pending.borrow_mut())
     }
+}
+
+#[cfg(debug_assertions)]
+pub fn choose_editor_command(menu_title: &str, item_title: &str) -> Result<(), String> {
+    let thread = MainThreadMarker::new().ok_or("Menu test must run on the main thread")?;
+    let bar = NSApplication::sharedApplication(thread).mainMenu().ok_or("No Studio menu")?;
+    let submenu = (0..bar.numberOfItems()).filter_map(|index| bar.itemAtIndex(index)?.submenu())
+        .find(|menu| menu.title().to_string() == menu_title)
+        .ok_or_else(|| format!("Missing {menu_title} menu"))?;
+    let index = (0..submenu.numberOfItems())
+        .find(|&index| submenu.itemAtIndex(index).is_some_and(|item| item.title().to_string() == item_title))
+        .ok_or_else(|| format!("Missing {item_title} in {menu_title}"))?;
+    submenu.performActionForItemAtIndex(index);
+    Ok(())
 }
 
 #[cfg(debug_assertions)]
