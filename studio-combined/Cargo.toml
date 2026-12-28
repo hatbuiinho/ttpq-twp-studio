@@ -13,6 +13,7 @@ photocraft-raster = { path = "../photocraft-upstream/crates/raster" }
 craft-photo = { package = "craft", git = "https://github.com/storytold/craft-libs", rev = "1e872cb47ad5b32bf2d2e3c5aa30e2b9eec913f3", default-features = false, features = ["dialogs"] }
 craft-flow = { git = "https://github.com/storytold/craft-libs", rev = "48083dd36e06fd27bea8f64c15627e7e7fa20ffc" }
 craft-markdown = { git = "https://github.com/storytold/craft-libs", rev = "48083dd36e06fd27bea8f64c15627e7e7fa20ffc" }
+craft-layout-ui = { package = "craft-ui-widgets", git = "https://github.com/storytold/craft-libs", rev = "48083dd36e06fd27bea8f64c15627e7e7fa20ffc" }
 craft-platform = { git = "https://github.com/storytold/craft-libs", rev = "48083dd36e06fd27bea8f64c15627e7e7fa20ffc", version = "=0.1.0", default-features = false, features = ["clipboard-system"] }
 log = "0.4"
 dirs = "7"
@@ -57,6 +58,9 @@ windows-sys = { version = "0.61", features = ["Win32_UI_Shell"] }
 velopack = "=1.2.161"
 uds_windows = "1.2"
 dunce = "1"
+
+[dev-dependencies]
+craft-layout-window = { package = "craft-window", git = "https://github.com/storytold/craft-libs", rev = "48083dd36e06fd27bea8f64c15627e7e7fa20ffc" }
 
 [profile.dev]
 debug = 0

@@ -189,6 +189,9 @@ impl eframe::App for Studio {
                 viewer.handle_wheel(ctx, &mut raw.events);
             }
         }
+        if self.show_home || self.workspace == Workspace::Photo {
+            photo_workspace::refresh_inactive_layout_input(ctx);
+        }
         if self.show_home { return; }
         match self.workspace {
             Workspace::Layout => self.editor.raw_input_hook(ctx, raw),

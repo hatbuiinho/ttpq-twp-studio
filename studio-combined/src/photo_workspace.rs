@@ -154,6 +154,16 @@ pub fn install_cursor_restore(ctx: &egui::Context) {
     ctx.add_plugin(PhotoCursorRestore);
 }
 
+pub fn refresh_inactive_layout_input(ctx: &egui::Context) {
+    use craft_layout_ui::runtime::{env::{RootEnv, Scale}, frame::{FrameInput, set_input}};
+
+    // DesignCraft's runtime still sees input on the shared context. Refresh its native
+    // button snapshot so lost-release recovery cannot end a live PhotoCraft drag.
+    let mut root = RootEnv::default();
+    root.scale = Scale::new(ctx.zoom_factor());
+    set_input(ctx, FrameInput::new(root));
+}
+
 pub fn configure_context(workspace: Workspace, ctx: &egui::Context, editor: &DesignApp) {
     configure_pointer_moves(workspace, ctx);
     match workspace {
@@ -227,6 +237,78 @@ mod tests {
         let _ = draw(&mut photo);
         let output = draw(&mut photo);
         assert!(output.platform_output.cursor_image.is_some(), "the brush tip must reach the native cursor output");
+    }
+
+    #[test]
+    fn photo_drag_survives_the_layout_runtime_between_press_and_release() {
+        use craft_layout_ui::runtime::{env::RootEnv, frame::{FrameInput, set_input}};
+        use craft_layout_window::system::{FakeSystem, HeldButtons};
+        use photocraft_ui_egui::{Tool, canvas::{CanvasHost, active_view, canvas_view}};
+        use serde_json::json;
+
+        let ctx = egui::Context::default();
+        setup_photo_context(&ctx);
+        let mouse = Arc::new(FakeSystem::default());
+        mouse.set_buttons_held(Some(HeldButtons::NONE));
+        craft_layout_ui::install(&ctx, craft_layout_ui::InstallSpec::new(Default::default(), mouse.clone())).unwrap();
+        install_cursor_restore(&ctx);
+        let mut photo = PhotocraftApp::with_context(ctx.clone(), photocraft_engine::Session::new(), Services::default());
+        photo.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        photo.sync_views();
+        photo.ui.views[0].zoom = 1.0;
+        photo.ui.views[0].center = [200.0, 150.0];
+        photo.ui.views[0].clear_pending();
+        photo.ui.tool = Tool::RectMarquee;
+
+        // DesignCraft last observed the released button, before switching to PhotoCraft.
+        set_input(&ctx, FrameInput::new(RootEnv::default()));
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
+        let mut time = 0.0;
+        let mut draw = |photo: &mut PhotocraftApp, events| {
+            time += 1.0 / 60.0;
+            let mut input = egui::RawInput { screen_rect: Some(rect), time: Some(time), events, ..Default::default() };
+            refresh_inactive_layout_input(&ctx);
+            eframe::App::raw_input_hook(photo, &ctx, &mut input);
+            let view = photo.ui.views[0].clone();
+            let _ = ctx.run_ui(input, |ui| {
+                canvas_view(photo, ui, CanvasHost::main(0), rect, view.clone(), true);
+            });
+        };
+        draw(&mut photo, vec![]);
+        draw(&mut photo, vec![]);
+        let screen = active_view(&photo).unwrap();
+        let to_screen = |x, y| screen.to_screen(craft_photo::behavior::kurbo::Point::new(x, y));
+        let start = to_screen(100.0, 100.0);
+        let middle = to_screen(150.0, 130.0);
+        let end = to_screen(200.0, 160.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE
+        };
+
+        for tool in [Tool::RectMarquee, Tool::Brush] {
+            photo.ui.tool = tool;
+            draw(&mut photo, vec![egui::Event::PointerMoved(start)]);
+            mouse.set_buttons_held(Some(HeldButtons::PRIMARY));
+            draw(&mut photo, vec![button(start, true)]);
+            draw(&mut photo, vec![egui::Event::PointerMoved(middle)]);
+            draw(&mut photo, vec![egui::Event::PointerMoved(end)]);
+            assert!(ctx.input(|i| i.pointer.primary_down()), "{tool:?} lost the held mouse button");
+            mouse.set_buttons_held(Some(HeldButtons::NONE));
+            draw(&mut photo, vec![button(end, false)]);
+            draw(&mut photo, vec![]);
+
+            if tool == Tool::RectMarquee {
+                let state = photo.session.active().unwrap();
+                let bounds = state.doc.selection.as_ref().expect("marquee drag creates a selection").content_bounds();
+                assert!(bounds.width() > 50 && bounds.height() > 30, "marquee must keep the drag's area");
+                photo.run("select.deselect", json!({})).unwrap();
+            } else {
+                let strokes: Vec<_> = photo.session.journal.iter().filter(|(id, _)| id == "paint.stroke").collect();
+                assert_eq!(strokes.len(), 1, "one gesture should commit one brush stroke");
+                let points = strokes[0].1["points"].as_array().expect("brush stroke points");
+                assert!(points.len() > 2, "the stroke should include drag movement");
+            }
+        }
     }
 
     #[test]
