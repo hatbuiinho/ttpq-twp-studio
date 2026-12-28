@@ -32,6 +32,7 @@ Bản Studio trước khi tích hợp Sparkle cần được thay một lần b�
 ## Windows x64
 
 Chuẩn bị binary release Windows, thư mục tài nguyên Studio và [Velopack CLI 1.2.161](https://docs.velopack.io/getting-started/rust).
+Build binary từ crate `studio-combined` để nhúng manifest Common Controls v6. Khi cross-compile cho Windows GNU, đặt `WINDRES` trỏ đến trình biên dịch resource của toolchain đích, ví dụ `x86_64-w64-mingw32-windres`.
 
 ```sh
 dotnet tool install --global vpk --version 1.2.161
