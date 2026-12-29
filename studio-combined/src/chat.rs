@@ -244,14 +244,14 @@ struct FileBatch {
 
 #[derive(Clone, Default)]
 struct DraftPreviews {
-    spread: Option<media::Preview>,
-    selected: Option<media::Preview>,
+    /// Pictures taken from an editor or the clipboard. They only show the assistant something.
+    snapshots: Vec<media::Preview>,
     references: Vec<ReferenceImage>,
 }
 
 impl DraftPreviews {
     fn iter(&self) -> impl Iterator<Item = &media::Preview> {
-        self.spread.iter().chain(self.selected.iter()).chain(self.references.iter().map(|reference| &reference.preview))
+        self.snapshots.iter().chain(self.references.iter().map(|reference| &reference.preview))
     }
 }
 
@@ -262,7 +262,7 @@ struct ReferenceImage {
 }
 
 enum PreparedAttachment {
-    SelectedImage(media::Preview),
+    Snapshot(media::Preview),
     Reference(ReferenceImage),
     Files {
         images: Vec<ReferenceImage>,
@@ -358,6 +358,8 @@ pub enum PanelAction {
     OpenSavedChat(RecentChat),
     ContinueUnsavedChat(String),
     Hide,
+    /// Attach a part of the image open in PhotoCraft.
+    AttachPhoto(crate::photo_ai::Source),
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -431,6 +433,7 @@ enum FileInteraction {
     Open(ChatFile),
     OpenInDesign(PathBuf),
     Reveal(RevealFile),
+    Copy(PathBuf),
 }
 
 #[derive(Default)]
@@ -520,6 +523,13 @@ pub struct Chat {
     image_index: image_library::Index,
     search_thumbnails: image_library::Thumbnails,
     preview_open: Option<ImagePreview>,
+    copier: crate::clipboard::Copier,
+    /// The message box as it was last drawn.
+    composer: Option<egui::Id>,
+    /// What PhotoCraft can hand over, while it is the open editor.
+    pub photo_sources: Option<crate::photo_ai::Sources>,
+    /// Studio draws the button that hides the assistant itself.
+    pub outer_hide: bool,
     pending_attachment: Option<PendingAttachment>,
     reviews: VecDeque<Review>,
     upload_tx: mpsc::Sender<UploadResponse>,
@@ -569,7 +579,7 @@ impl Default for Chat {
             identity_status:String::new(), signed_out:false, offer_login:false, login_prompt:false, login_id:None, login_url:None, login_started:None, browser_result:None, models:Vec::new(),
             limits:Value::Null, account_usage:Value::Null, usage_status:String::new(),
             skill:None, skill_ready:false, skill_status:String::new(), skill_epoch:0, skill_roots:None, requested_skill_roots:Vec::new(), skill_catalog:Catalog::default(), skill_refresh_at:None,
-            media:media::Library::new().ok(), image_index:Default::default(), search_thumbnails:Default::default(), preview_open:None, pending_attachment:None,
+            media:media::Library::new().ok(), image_index:Default::default(), search_thumbnails:Default::default(), preview_open:None, copier:Default::default(), composer:None, photo_sources:None, outer_hide:false, pending_attachment:None,
             reveal_rx: None, file_tx, file_rx, reviews:VecDeque::new(), upload_tx, upload_rx,
         }
     }
@@ -1301,7 +1311,7 @@ impl Chat {
         chat.scope = scope;
         chat.history_id = id.or_else(|| Some(format!("chat-live-{}-{}", history::now(), chat.messages.len())));
         let mut previews: Vec<_> = chat.draft_previews.iter().cloned().collect();
-        let mut preview_sources = vec![None; chat.draft_previews.spread.iter().count() + chat.draft_previews.selected.iter().count()];
+        let mut preview_sources = vec![None; chat.draft_previews.snapshots.len()];
         preview_sources.extend(chat.draft_previews.references.iter().map(|reference| Some(reference.path.clone())));
         if let Some(preview) = &chat.attachment {
             previews.insert(0, preview.clone());
@@ -2300,6 +2310,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_chat_title_leaves_out_the_skills_called_first() {
+        assert_eq!(chat_title("$dan-trang-tap $kiem-tra 20 trang đôi ạ"), "20 trang đôi ạ");
+        assert_eq!(chat_title("20 trang $x"), "20 trang $x");
+        assert_eq!(chat_title("$dan-trang-tap"), "$dan-trang-tap");
+    }
+
+    #[test]
     fn workspace_completion_rows_stay_single_line_at_narrow_widths() {
         let ctx = egui::Context::default();
         ctx.run_ui(Default::default(), |ui| {
@@ -2516,7 +2533,7 @@ mod tests {
         });
         frame.textures_delta.clear();
         assert!(frame.shapes.iter().any(|shape| matches!(
-            &shape.shape, egui::Shape::Text(text) if text.galley.text() == "Kết nối Codex"
+            &shape.shape, egui::Shape::Text(text) if text.galley.text() == "Kết nối"
                 && text.visual_bounding_rect().bottom() <= 40.0
                 && shape.clip_rect.contains_rect(text.visual_bounding_rect())
         )));
@@ -3471,6 +3488,7 @@ impl Chat {
     }
 
     fn poll_attachment(&mut self) {
+        self.poll_copy();
         let Some(pending) = &self.pending_attachment else { return };
         let result = match pending.result.try_recv() {
             Ok(result) => result,
@@ -3483,7 +3501,7 @@ impl Chat {
             Ok(prepared) => {
                 let chat = self.conversations.entry(document).or_default();
                 match prepared {
-                    PreparedAttachment::SelectedImage(preview) => chat.draft_previews.selected = Some(preview),
+                    PreparedAttachment::Snapshot(preview) => chat.draft_previews.snapshots.push(preview),
                     PreparedAttachment::Reference(reference) => chat.draft_previews.references.push(reference),
                     PreparedAttachment::Files { images, uploads, rejected, replace_existing } => {
                         chat.draft_uploads.extend(uploads);
@@ -3578,8 +3596,75 @@ impl Chat {
 
     fn attach_selected(&mut self, ctx: &egui::Context, document: Option<Document>, source: media::SelectedImage) {
         self.prepare_attachment(ctx, document, move |directory| {
-            source.preview(directory).map(PreparedAttachment::SelectedImage)
+            source.preview(directory).map(PreparedAttachment::Snapshot)
         });
+    }
+
+    /// Attaches a picture taken from PhotoCraft or the clipboard to the chat that shows.
+    pub fn attach_picture(
+        &mut self, editor: &DesignApp, ctx: &egui::Context, title: String,
+        make: impl FnOnce() -> Result<image::RgbaImage, String> + Send + 'static,
+    ) {
+        if self.job.is_some() || self.pending_attachment.is_some() || self.approval_pending() {
+            self.status = "Đợi thao tác hiện tại hoàn tất rồi đính kèm ảnh.".into();
+            return;
+        }
+        let (document, _) = self.context(editor);
+        self.prepare_attachment(ctx, document, move |directory| {
+            media::snapshot(make()?, directory, title).map(PreparedAttachment::Snapshot)
+        });
+    }
+
+    /// Whether the keyboard is in the message box.
+    pub fn composer_focused(&self, ctx: &egui::Context) -> bool {
+        self.composer.is_some_and(|id| ctx.memory(|memory| memory.has_focus(id)))
+    }
+
+    /// Attaches files or an image pasted into the message box.
+    pub fn paste(&mut self, editor: &DesignApp, ctx: &egui::Context, pasted: crate::clipboard::Pasted) {
+        match pasted {
+            crate::clipboard::Pasted::Files(paths) => self.drop_files(editor, ctx, paths),
+            crate::clipboard::Pasted::Image(image) =>
+                self.attach_picture(editor, ctx, "Ảnh đã dán".into(), move || Ok(image)),
+        }
+    }
+
+    pub fn report(&mut self, status: String) { self.status = status; }
+
+    /// Opens a picture of another panel in the viewer.
+    pub fn open_picture(&mut self, title: String, path: PathBuf) {
+        if let Some(library) = &mut self.media { library.close_full(); }
+        self.preview_open = Some(ImagePreview::new(media::Preview { title, path, size: egui::Vec2::ZERO }));
+    }
+
+    fn copy_image(&mut self, ctx: &egui::Context, path: PathBuf) {
+        self.copy_note("Đang sao chép ảnh…".into());
+        self.copier.start(ctx, move || crate::clipboard::file(&path));
+    }
+
+    fn copy_note(&mut self, text: String) {
+        if let Some(preview) = &mut self.preview_open { preview.note(text); } else { self.status = text; }
+    }
+
+    fn poll_copy(&mut self) {
+        match self.copier.poll() {
+            Some(Ok(copied)) => self.copy_note(format!("Đã sao chép ảnh ({}).", copied.label())),
+            Some(Err(error)) => self.copy_note(error),
+            None => {}
+        }
+    }
+
+    /// Does what the user asked of an image in the conversation. `original` is its file at full size.
+    fn image_action(&mut self, ctx: &egui::Context, action: CardAction, preview: media::Preview, original: Option<PathBuf>) {
+        let original = original.filter(|path| path.is_file());
+        match action {
+            CardAction::Open => {
+                let viewer = ImagePreview::new(preview);
+                self.preview_open = Some(match original { Some(path) => viewer.with_original(path), None => viewer });
+            }
+            CardAction::Copy => self.copy_image(ctx, original.unwrap_or(preview.path)),
+            CardAction::Reveal => self.reveal_file(ctx, RevealFile::local(original.unwrap_or(preview.path))),
+        }
     }
 
     fn attach_reference(&mut self, ctx: &egui::Context, document: Option<Document>, entry: image_library::Entry) {
@@ -3615,34 +3700,53 @@ impl Chat {
         let mut hide = false;
         let mut account_clicked = false;
         let account_action = match self.connection {
-            Connection::Offline => Some("Kết nối Codex"),
+            Connection::Offline => Some("Kết nối"),
             Connection::SignIn => Some("Đăng nhập"),
             Connection::SigningIn => Some("Đang đăng nhập…"),
             _ => None,
         };
+        let context = self.header_context(editor, doc, workspace);
         let header_size = egui::vec2(ui.available_width(), 28.0);
         ui.allocate_ui_with_layout(header_size, egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            hide = ui.add_enabled_ui(!self.approval_pending(), |ui| {
-                crate::icons::Icon::Panel.button(ui, "Ẩn trợ lý", theme.icon)
-            }).inner.clicked();
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if !self.outer_hide {
+                hide = ui.add_enabled_ui(!self.approval_pending(), |ui| {
+                    crate::icons::Icon::Panel.button(ui, "Ẩn trợ lý · ⌘⇧K", theme.icon)
+                }).inner.clicked();
+            }
             if crate::icons::Icon::Photo.button(ui, "Ảnh & tệp", if self.gallery_open { theme.accent } else { theme.icon }).clicked() {
                 if self.gallery_open { self.close_gallery(); } else { self.open_gallery(); }
             }
             if let Some(label) = account_action {
-                account_clicked = ui.add(egui::Button::new(label).min_size(egui::vec2(0.0, 28.0)))
+                account_clicked = ui.add(egui::Button::new(label).min_size(egui::vec2(0.0, 26.0)))
                     .on_hover_text(status).clicked();
             }
             let room = egui::vec2(ui.available_width(), 28.0);
             ui.allocate_ui_with_layout(room, egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 if account_action.is_none() {
-                    let (indicator, response) = ui.allocate_exact_size(egui::vec2(8.0, 18.0), egui::Sense::hover());
+                    let (indicator, response) = ui.allocate_exact_size(egui::vec2(10.0, 18.0), egui::Sense::hover());
                     let color = if self.connection == Connection::Ready { theme.good } else { theme.text_dim };
                     ui.painter().circle_filled(indicator.center(), 3.0, color);
                     response.on_hover_text(status);
                 }
-                let mut title_label = egui::Atoms::new(egui::RichText::new(&title).strong());
-                title_label.push_right(egui::RichText::new("▾").weak());
-                let switch = ui.add(egui::Button::new(title_label)
+                if context.elsewhere {
+                    let (slot, reply) = ui.allocate_exact_size(egui::vec2(15.0, 28.0), egui::Sense::hover());
+                    let slot = egui::Rect::from_center_size(slot.center(), egui::Vec2::splat(14.0));
+                    crate::icons::Icon::Layout.paint(ui.painter(), slot, theme.accent);
+                    reply.on_hover_text(&context.detail);
+                }
+                // The project keeps at most two fifths of the row; the rest is the chat's name.
+                let font = egui::TextStyle::Body.resolve(ui.style());
+                let text = ui.painter().layout_no_wrap(context.name.clone(), font, theme.text_dim);
+                let width = (text.size().x + 1.0).min(ui.available_width() * 0.42);
+                ui.add_sized(egui::vec2(width, 28.0), egui::Label::new(egui::RichText::new(&context.name).weak()).truncate())
+                    .on_hover_text(&context.detail);
+                let (arrow, _) = ui.allocate_exact_size(egui::vec2(9.0, 28.0), egui::Sense::hover());
+                let arrow = egui::Rect::from_center_size(arrow.center(), egui::Vec2::splat(11.0));
+                crate::icons::Icon::ChevronRight.paint(ui.painter(), arrow, theme.text_dim);
+                let mut title_label = egui::Atoms::new(egui::RichText::new(chat_title(&title)).strong());
+                title_label.extend_right(crate::icons::Icon::ChevronDown.glyph(ctx, theme.icon, 12.0));
+                let switch = ui.add(egui::Button::new(title_label).min_size(egui::vec2(0.0, 26.0))
                     .frame_when_inactive(false).truncate()).on_hover_text(format!("{title}\nChuyển cuộc trò chuyện"));
                 switch.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Chuyển cuộc trò chuyện · {title}")));
                 if switch.clicked() {
@@ -3667,26 +3771,32 @@ impl Chat {
         self.history_window(ctx, doc, &scope, destinations).or(action)
     }
 
+    /// What the chat is about: the project, else the open document.
+    fn header_context(
+        &self, editor: &DesignApp, document: Option<Document>, workspace: crate::photo_workspace::Workspace,
+    ) -> HeaderContext {
+        let project = self.project.as_ref().map(|project| project.name.as_str());
+        let Some(state) = document.and_then(|_| editor.session.active()) else {
+            let name = project.unwrap_or("Chat chung").to_owned();
+            return HeaderContext { detail: name.clone(), name, elsewhere: false };
+        };
+        let title = &state.doc.title;
+        let mut detail = format!("{title}\n{}", project.unwrap_or(&self.prefs.volume));
+        if let Some(frame) = selected_graphic(editor) { detail.push_str(&format!("\nKhung {frame}")); }
+        let name = project.map_or_else(|| title.to_string(), str::to_owned);
+        if workspace == crate::photo_workspace::Workspace::Photo {
+            detail.insert_str(0, "Chat đang đọc tài liệu mở trong DesignCraft\n");
+            return HeaderContext { name, detail, elsewhere: true };
+        }
+        HeaderContext { name, detail, elsewhere: false }
+    }
+
     fn conversation_panel(
         &mut self, ui: &mut egui::Ui, editor: &mut DesignApp, ctx: &egui::Context,
         document: Option<Document>, workspace: crate::photo_workspace::Workspace,
     ) -> Option<PanelAction> {
         let in_photo = workspace == crate::photo_workspace::Workspace::Photo;
         let frame = document.and_then(|_| selected_graphic(editor));
-        if let Some(state) = document.and_then(|_| editor.session.active()) {
-            if in_photo { ui.weak("Ngữ cảnh chat · DesignCraft"); }
-            ui.strong(&state.doc.title);
-            ui.horizontal_wrapped(|ui| {
-                if let Some(project) = &self.project {
-                    ui.weak(&project.name);
-                } else {
-                    ui.weak(&self.prefs.volume);
-                }
-                if let Some(frame) = frame { ui.weak(format!("Khung {frame}")); }
-            });
-        } else {
-            ui.strong(self.project.as_ref().map_or("Chat chung", |project| project.name.as_str()));
-        }
         if !self.status.is_empty() { ui.small(&self.status); }
         let active = self.turn.as_ref().is_some_and(|turn| turn.document == document);
         let busy = self.turn.is_some() || self.job.is_some() || self.pending_attachment.is_some() || self.approval_pending();
@@ -3706,7 +3816,6 @@ impl Chat {
         if let Some(action) = action && let Err(error) = self.start_psd(editor, ctx, action) {
             self.status = error;
         }
-        ui.separator();
 
         let active_message = self.turn.as_ref().filter(|turn| turn.document == document)
             .and_then(|turn| turn.message_start.checked_sub(1));
@@ -3745,6 +3854,10 @@ impl Chat {
         let mut add_folder = false;
         let mut add_spread = false;
         let mut add_selected = false;
+        let mut add_frames = false;
+        let mut add_pasted = false;
+        let mut add_photo = None;
+        let any_selected = editor.session.active().is_some_and(|state| !state.selection.items.is_empty());
         let selected = media::SelectedImage::current(editor);
         let mut remove_attachment = false;
         let original = self.prefs.clone();
@@ -3803,47 +3916,35 @@ impl Chat {
                 }
                 let mut promote = None;
                 let mut remove_reference = None;
+                let mut remove_snapshot: Option<usize> = None;
                 let mut remove_upload = None;
                 let mut remove_folder = None;
                 if has_preview || chat.has_attachments() {
-                    egui::ScrollArea::vertical().id_salt(("draft_images", document)).max_height(92.0).show(ui, |ui| {
-                if has_preview {
-                    ui.horizontal_wrapped(|ui| {
-                        if let Some(preview) = &chat.attachment {
-                            if image_card(ui,ctx,&mut self.media,preview,62.0,44.0) { self.preview_open = Some(ImagePreview::new(preview.clone())); }
-                            remove_attachment = ui.add_enabled(can_edit_draft,egui::Button::new("Gỡ ảnh")).clicked();
-                        }
-                        for (slot, label) in [(&mut chat.draft_previews.spread, "Trang đôi"), (&mut chat.draft_previews.selected, "Ảnh đang chọn")] {
-                            if let Some(preview) = slot.as_ref() {
-                                let remove = ui.horizontal(|ui| {
-                                    if image_card(ui,ctx,&mut self.media,preview,62.0,44.0) { self.preview_open = Some(ImagePreview::new(preview.clone())); }
-                                    ui.small(label);
-                                    ui.add_enabled(can_edit_draft,egui::Button::new("×")).on_hover_text(format!("Gỡ {label}")).clicked()
-                                }).inner;
-                                if remove { *slot = None; }
-                            }
-                        }
-                    });
+                    egui::ScrollArea::vertical().id_salt(("draft_images", document)).max_height(114.0).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                if let Some(preview) = &chat.attachment {
+                    let (open, remove) = draft_card(ui, ctx, &mut self.media, preview, Some("Ảnh thay thế"), can_edit_draft, |_| {});
+                    if let Some(action) = open { clicked = Some((action, preview.clone(), chat.image.clone())); }
+                    remove_attachment = remove;
                 } else if let Some(path) = &chat.image {
                     ui.small(image_name(path));
                 }
+                for (index, preview) in chat.draft_previews.snapshots.iter().enumerate() {
+                    let (open, remove) = draft_card(ui, ctx, &mut self.media, preview, None, can_edit_draft, |_| {});
+                    if let Some(action) = open { clicked = Some((action, preview.clone(), None)); }
+                    if remove { remove_snapshot = Some(index); }
+                }
                 for (index, reference) in chat.draft_previews.references.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        if image_card(ui,ctx,&mut self.media,&reference.preview,54.0,38.0) {
-                            self.preview_open = Some(ImagePreview::new(reference.preview.clone()));
+                    let (open, remove) = draft_card(ui, ctx, &mut self.media, &reference.preview, None, can_edit_draft, |ui| {
+                        if document.is_some() {
+                            let more = Icon::More.button(ui, "Tùy chọn ảnh", theme.icon);
+                            egui::Popup::menu(&more).show(|ui| {
+                                if ui.button("Dùng làm ảnh thay thế").clicked() { promote = Some(index); ui.close(); }
+                            });
                         }
-                        ui.add(egui::Label::new(&reference.preview.title).truncate()).on_hover_text(&reference.preview.title);
-                        ui.add_enabled_ui(can_edit_draft, |ui| {
-                            if document.is_some() {
-                                ui.menu_button("…", |ui| {
-                                    if ui.button("Dùng làm ảnh thay thế").clicked() { promote = Some(index); ui.close(); }
-                                    if ui.button("Gỡ ảnh tham chiếu").clicked() { remove_reference = Some(index); ui.close(); }
-                                });
-                            } else if ui.button("×").on_hover_text("Gỡ ảnh tham chiếu").clicked() {
-                                remove_reference = Some(index);
-                            }
-                        });
                     });
+                    if let Some(action) = open { clicked = Some((action, reference.preview.clone(), Some(reference.path.clone()))); }
+                    if remove { remove_reference = Some(index); }
                 }
                 for (index, folder) in chat.draft_folders.iter().enumerate() {
                     ui.horizontal(|ui| {
@@ -3875,6 +3976,7 @@ impl Chat {
                 if let Some(index) = remove_folder { chat.draft_folders.remove(index); }
                 if let Some(index) = remove_upload { chat.draft_uploads.remove(index); }
                 if let Some(index) = remove_reference { chat.draft_previews.references.remove(index); }
+                if let Some(index) = remove_snapshot { chat.draft_previews.snapshots.remove(index); }
                 if remove_attachment { chat.image = None; chat.attachment = None; }
                 let available = ui.available_width();
                 let mut matches = Vec::new();
@@ -3890,6 +3992,7 @@ impl Chat {
                 let ime_in_frame = ui.input(|input| input.events.iter().any(|event| matches!(event,
                     egui::Event::Ime(egui::ImeEvent::Preedit { .. } | egui::ImeEvent::Commit(_)))));
                 let composing = chat.ime_preedit || ime_in_frame;
+                let mentions = ui.make_persistent_id(("chat-mentions", document, chat.history_id.as_deref()));
                 let completion = ui.horizontal_top(|ui| {
                     let completion = ui.allocate_ui_with_layout(
                         egui::vec2(available, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
@@ -3897,7 +4000,7 @@ impl Chat {
                             egui::ScrollArea::vertical()
                                 .id_salt(("composer_scroll", document, chat.history_id.as_deref()))
                                 .max_height(maximum_height).auto_shrink([false, true])
-                                .show(ui, |ui| egui::CompletionPopup::new(ui.make_persistent_id(("chat-mentions", document, chat.history_id.as_deref())))
+                                .show(ui, |ui| egui::CompletionPopup::new(mentions)
                                 .word_boundary(skill_catalog::mention_boundary)
                                 .max_height(240.0)
                                 .accept_keys(if composing { vec![egui::Key::Tab] } else { vec![egui::Key::Tab, egui::Key::Enter] })
@@ -3930,18 +4033,16 @@ impl Chat {
                                     let cursor = query.word_range.end.0;
                                     let Some((_, search)) = image_library::mention(query.text,cursor) else { return Vec::new(); };
                                     matches = index.search(search);
+                                    crate::studio_style::fit_completions(ctx, mentions, matches.len());
                                     if let Some(library) = library.as_ref() { thumbnails.request(&matches,library.directory(),ctx); }
                                     matches.iter().enumerate().map(|(i, entry)| {
                                         let label = if matches.iter().filter(|other| other.name() == entry.name()).count() > 1 {
                                             format!("{} ({}) [{}] ", entry.name(),entry.kind,i+1)
                                         } else { format!("@{} ",entry.name()) };
                                         let mut content = egui::Atoms::new(egui::RichText::new(entry.name()).strong());
-                                        if let (Some(preview), Some(library)) = (thumbnails.get(&entry.path), library.as_mut())
-                                            && let Ok(texture) = library.thumbnail(ctx,preview)
-                                        {
-                                            let size = texture.size_vec2();
-                                            content.push_left(egui::Image::new((texture.id(),size*(30.0/size.x.max(size.y)))));
-                                        }
+                                        let picture = thumbnails.get(&entry.path).zip(library.as_mut())
+                                            .and_then(|(preview, library)| library.thumbnail(ctx,preview).ok());
+                                        content.push_left(crate::studio_style::row_picture(picture, 28.0));
                                         egui::Suggestion::new(label).content(content).description(entry.location())
                                     }).collect()
                                 })).inner
@@ -3956,6 +4057,7 @@ impl Chat {
                     }).map(|(_,entry)| entry.clone())
                 });
                 let composer = completion.text_edit.response;
+                self.composer = Some(composer.id);
                 let mut accepted_workspace = false;
                 if let Some(prefix) = workspace_prefix && let Some(accepted) = &completion.accepted
                     && let Some(index) = accepted.insert.strip_prefix('/').and_then(|value| value.parse::<usize>().ok())
@@ -4038,18 +4140,37 @@ impl Chat {
                         .on_hover_text("Đính kèm tệp");
                     attach.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can_edit_draft, "Đính kèm tệp"));
                     egui::Popup::menu(&attach).show(|ui| {
-                        if ui.add_enabled(can_edit_draft, egui::Button::new("Tệp từ máy…")).clicked() {
+                        let row = |ui: &mut egui::Ui, icon: Icon, label: &str, ready: Result<(), &str>| {
+                            let button = ui.add_enabled(can_edit_draft && ready.is_ok(), egui::Button::new(icon.label(ctx, label, theme.icon)));
+                            let clicked = button.clicked();
+                            if let Err(reason) = ready { button.on_disabled_hover_text(reason); }
+                            if clicked { ui.close(); }
+                            clicked
+                        };
+                        if row(ui, Icon::File, "Tệp từ máy…", Ok(())) {
                             add_image = true;
-                            ui.close();
                         }
-                        if ui.add_enabled(can_edit_draft, egui::Button::new(crate::icons::Icon::Folder.label(ctx, "Thêm thư mục…", theme.icon))).clicked() {
-                            add_folder = true;
-                            ui.close();
-                        }
-                        if document.is_some() {
-                            add_spread = ui.add_enabled(can_edit_draft, egui::Button::new("Trang đôi đang mở")).clicked();
-                            add_selected = ui.add_enabled(can_edit_draft && selected.is_some(), egui::Button::new("Ảnh đang chọn"))
-                                .on_disabled_hover_text("Chọn một khung có ảnh trên canvas.").clicked();
+                        add_folder = row(ui, Icon::Folder, "Thêm thư mục…", Ok(()));
+                        add_pasted = row(ui, Icon::Copy, "Dán từ clipboard", Ok(()));
+                        if let Some(sources) = self.photo_sources {
+                            use crate::photo_ai::Source;
+                            ui.separator();
+                            ui.small(egui::RichText::new("Từ PhotoCraft").weak());
+                            for (icon, label, ready, source) in [
+                                (Icon::Select, "Vùng chọn", sources.selection, Source::Selection),
+                                (Icon::Layers, "Layer đang chọn", sources.layers, Source::Layers),
+                                (Icon::Photo, "Toàn ảnh", sources.image, Source::Image),
+                            ] {
+                                if row(ui, icon, label, ready) { add_photo = Some(source); }
+                            }
+                        } else if document.is_some() {
+                            ui.separator();
+                            ui.small(egui::RichText::new("Từ DesignCraft").weak());
+                            let any = if any_selected { Ok(()) } else { Err("Chọn một khung trên trang trước.") };
+                            add_frames = row(ui, Icon::Select, "Khung đang chọn", any);
+                            let picture = if selected.is_some() { Ok(()) } else { Err("Chọn một khung có ảnh trên trang.") };
+                            add_selected = row(ui, Icon::Photo, "Ảnh gốc trong khung", picture);
+                            add_spread = row(ui, Icon::Layout, "Trang đôi đang mở", Ok(()));
                         }
                     });
                     if !working {
@@ -4179,8 +4300,11 @@ impl Chat {
                                 if let Some(previews) = chat.previews.get(&i) {
                                     for (index, preview) in previews.iter().enumerate() {
                                         if chat.removed.contains(&chat.preview_key(i, index)) { continue; }
-                                        if image_card(ui,ctx,library,preview,width-22.0,150.0) {
-                                            clicked = Some(preview.clone());
+                                        if let Some(action) = image_card(ui,ctx,library,preview,width-22.0,150.0) {
+                                            // The slots of removed images stay in the list of sources.
+                                            let slot = chat.preview_slots.get(&i).and_then(|slots| slots.get(index)).copied().unwrap_or(index);
+                                            let source = chat.preview_sources.get(&i).and_then(|paths| paths.get(slot)).cloned().flatten();
+                                            clicked = Some((action, preview.clone(), source));
                                         }
                                     }
                                 }
@@ -4265,7 +4389,7 @@ impl Chat {
             ctx.request_repaint();
         }
         if skill_changed { self.persist_history(document); }
-        if let Some(clicked) = clicked { self.preview_open = Some(ImagePreview::new(clicked)); }
+        if let Some((action, preview, source)) = clicked { self.image_action(ctx, action, preview, source); }
 
         if continue_turn {
             prompt = Some(("Tiếp tục phần còn dang dở của yêu cầu trước.".into(), false));
@@ -4304,10 +4428,18 @@ impl Chat {
                 Err(error) => self.status = format!("Không mở được thư mục. {error}"),
             }
         }
-        if add_spread && let Some(library) = &self.media {
-            match media::spread(editor,ctx,&library.directory(),"Trang đôi") {
-                Ok(preview) => self.conversations.entry(document).or_default().draft_previews.spread = Some(preview),
+        if (add_spread || add_frames) && let Some(library) = &self.media {
+            let taken = if add_spread { media::spread(editor,ctx,&library.directory(),"Trang đôi") }
+                else { media::selected_frames(editor,&library.directory()) };
+            match taken {
+                Ok(preview) => self.conversations.entry(document).or_default().draft_previews.snapshots.push(preview),
                 Err(error) => self.status = error,
+            }
+        }
+        if add_pasted {
+            match crate::clipboard::read() {
+                Some(pasted) => self.paste(editor, ctx, pasted),
+                None => self.status = "Clipboard chưa có ảnh hoặc tệp.".into(),
             }
         }
         if add_selected && let Some(source) = selected { self.attach_selected(ctx, document, source); }
@@ -4325,7 +4457,7 @@ impl Chat {
             };
             if let Err(error) = result { self.status = error; }
         }
-        self.file_interaction(ctx, clicked_file)
+        self.file_interaction(ctx, clicked_file).or(add_photo.map(PanelAction::AttachPhoto))
     }
 
     fn history_window(&mut self, ctx: &egui::Context, document: Option<Document>, scope: &Scope,
@@ -4424,13 +4556,18 @@ impl Chat {
                                 for (number, saved) in previews.iter().enumerate() {
                                     if record.removed.contains(&AttachmentKey::new(AttachmentKind::Preview, index, number)) { continue; }
                                     let Some(preview) = store.restore_preview(&record.id, saved) else { continue };
-                                    if image_card(ui, ctx, &mut self.media, &preview, ui.available_width(), 150.0) {
-                                        clicked_file = Some(FileInteraction::Open(ChatFile {
-                                            title: preview.title.clone(),
-                                            action: FileAction::Image { original: preview.path.clone(), preview },
-                                            key: None,
-                                        }));
-                                    }
+                                    let source = record.preview_sources.get(&index).and_then(|paths| paths.get(number)).cloned().flatten()
+                                        .filter(|path| path.is_file()).unwrap_or_else(|| preview.path.clone());
+                                    clicked_file = image_card(ui, ctx, &mut self.media, &preview, ui.available_width(), 150.0)
+                                        .map(|action| match action {
+                                            CardAction::Copy => FileInteraction::Copy(source.clone()),
+                                            CardAction::Reveal => FileInteraction::Reveal(RevealFile::local(source.clone())),
+                                            CardAction::Open => FileInteraction::Open(ChatFile {
+                                                title: preview.title.clone(),
+                                                action: FileAction::Image { original: source.clone(), preview: preview.clone() },
+                                                key: None,
+                                            }),
+                                        }).or(clicked_file.take());
                                 }
                             }
                             if let Some(files) = record.files.get(&index) {
@@ -4795,6 +4932,10 @@ impl Chat {
             }
             FileInteraction::Reveal(file) => {
                 self.reveal_file(ctx, file);
+                return None;
+            }
+            FileInteraction::Copy(path) => {
+                self.copy_image(ctx, path);
                 return None;
             }
         };
@@ -5319,12 +5460,29 @@ impl Chat {
 
     pub(crate) fn preview_window(&mut self, ctx: &egui::Context) {
         if let Some(preview) = &mut self.preview_open {
-            let (open, reveal) = preview.show(ctx, self.media.as_mut());
-            if !open { self.close_preview(); }
-            if let Some(file) = reveal { self.reveal_file(ctx, file); }
+            let reply = preview.show(ctx, self.media.as_mut());
+            if let Some(path) = reply.copy { self.copy_image(ctx, path); }
+            if reply.close { self.close_preview(); }
+            if let Some(file) = reply.reveal { self.reveal_file(ctx, file); }
         }
     }
 
+}
+
+struct HeaderContext {
+    name: String,
+    detail: String,
+    /// The document is open in DesignCraft while PhotoCraft shows.
+    elsewhere: bool,
+}
+
+/// A chat's name without the skills called at its start.
+fn chat_title(title: &str) -> &str {
+    let mut rest = title.trim();
+    while let Some((_, after)) = rest.strip_prefix('$').and_then(|call| call.split_once(char::is_whitespace)) {
+        rest = after.trim_start();
+    }
+    if rest.is_empty() { title } else { rest }
 }
 
 fn prompt_enter(event: &egui::Event) -> Option<bool> {
@@ -5546,10 +5704,16 @@ fn output_card(
     previews: &mut crate::file_previews::Cache, file: &ChatFile, width: f32,
 ) -> Option<FileInteraction> {
     let image = matches!(file.action, FileAction::Image { .. });
-    let clicked_image = matches!(&file.action, FileAction::Image { preview, .. }
-        if image_card(ui, ctx, library, preview, width, 190.0));
-    attachment_row(ui, previews, file, file.action_label(), !image)
-        .or_else(|| clicked_image.then(|| FileInteraction::Open(file.clone())))
+    let chosen = match &file.action {
+        FileAction::Image { preview, original } => image_card(ui, ctx, library, preview, width, 190.0)
+            .map(|action| (action, original.clone())),
+        _ => None,
+    };
+    attachment_row(ui, previews, file, file.action_label(), !image).or_else(|| chosen.map(|(action, original)| match action {
+        CardAction::Open => FileInteraction::Open(file.clone()),
+        CardAction::Copy => FileInteraction::Copy(original),
+        CardAction::Reveal => FileInteraction::Reveal(file.reveal_file().unwrap_or_else(|| RevealFile::local(original))),
+    }))
 }
 
 fn attachment_row(
@@ -5615,19 +5779,82 @@ fn attachment_row(
     action
 }
 
+/// An image waiting in the message box: its picture, its name with a `role` under it, and the button that takes it off.
+/// Returns what the user wants with the picture, and whether to take it off.
+fn draft_card(
+    ui: &mut egui::Ui, ctx: &egui::Context, library: &mut Option<media::Library>, preview: &media::Preview,
+    role: Option<&str>, enabled: bool, extra: impl FnOnce(&mut egui::Ui),
+) -> (Option<CardAction>, bool) {
+    let theme = designcraft_ui_egui::theme::Tokens::get(ctx);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (slot, _) = ui.allocate_exact_size(egui::vec2(46.0, 34.0), egui::Sense::hover());
+        let layout = egui::Layout::centered_and_justified(egui::Direction::LeftToRight);
+        let mut picture = ui.new_child(egui::UiBuilder::new().max_rect(slot).layout(layout));
+        let action = image_card(&mut picture, ctx, library, preview, slot.width(), slot.height());
+        let remove = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let remove = ui.add_enabled_ui(enabled, |ui| {
+                let remove = crate::icons::Icon::Close.button(ui, "Gỡ ảnh", theme.icon).clicked();
+                extra(ui);
+                remove
+            }).inner;
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                if let Some(role) = role { ui.small(egui::RichText::new(role).color(theme.accent)); }
+                ui.add(egui::Label::new(&preview.title).truncate()).on_hover_text(&preview.title);
+            });
+            remove
+        }).inner;
+        (action, remove)
+    }).inner
+}
+
+/// What the user wants with an image in the chat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CardAction {
+    Open,
+    Copy,
+    Reveal,
+}
+
+/// An image in the chat. A click opens it; the right button and, on a large one, a button in its corner copy it.
 fn image_card(
     ui: &mut egui::Ui, ctx: &egui::Context, library: &mut Option<media::Library>,
     preview: &media::Preview, width: f32, height: f32,
-) -> bool {
-    let Some(library) = library else { return false };
-    let size = preview.size;
+) -> Option<CardAction> {
+    use crate::icons::Icon;
+    let library = library.as_mut()?;
+    let size = preview.size.max(egui::Vec2::splat(1.0));
     let scale = (width / size.x).min(height / size.y).min(1.0);
     let (rect, response) = ui.allocate_exact_size(size*scale,egui::Sense::click());
+    let theme = designcraft_ui_egui::theme::Tokens::get(ctx);
     if ui.is_rect_visible(rect) && let Ok(texture) = library.thumbnail(ctx,preview) {
-        let theme = designcraft_ui_egui::theme::Tokens::get(ctx);
         crate::file_previews::paint_slot(ui, rect, theme.input, Some(texture));
     }
-    response.on_hover_text(&preview.title).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    let mut action = response.clicked().then_some(CardAction::Open);
+    response.context_menu(|ui| {
+        for (icon, label, choice) in [
+            (Icon::Copy, "Sao chép ảnh", CardAction::Copy),
+            (Icon::Open, "Xem lớn", CardAction::Open),
+            (Icon::Folder, RevealFile::LABEL, CardAction::Reveal),
+        ] {
+            if ui.button(icon.label(ctx, label, theme.icon)).clicked() {
+                action = Some(choice);
+                ui.close();
+            }
+        }
+    });
+    if rect.width() >= 72.0 && rect.height() >= 56.0 && response.contains_pointer() {
+        let corner = egui::Rect::from_min_size(rect.right_top() + egui::vec2(-32.0, 6.0), egui::Vec2::splat(26.0));
+        let copy = ui.interact(corner, response.id.with("copy"), egui::Sense::click());
+        let fill = if copy.hovered() { theme.hover } else { theme.panel };
+        ui.painter().rect(corner, 7, fill, egui::Stroke::new(1.0, theme.divider), egui::StrokeKind::Inside);
+        Icon::Copy.paint(ui.painter(), corner.shrink(5.5), theme.icon);
+        copy.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Sao chép ảnh"));
+        if copy.on_hover_text("Sao chép ảnh").clicked() { action = Some(CardAction::Copy); }
+    } else {
+        response.on_hover_text(&preview.title).on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    action
 }
 
 pub fn settings_smoke(image: PathBuf, skill: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
@@ -5687,7 +5914,7 @@ pub fn settings_smoke(image: PathBuf, skill: Option<PathBuf>) -> Result<(), Box<
     chat.attach_selected(&ctx,Some(document),source);
     let folder = chat.media.as_ref().ok_or("No preview library")?.directory();
     let spread = media::spread_at(&mut editor,&ctx,&folder,"Trang đôi",0)?;
-    chat.conversations.entry(Some(document)).or_default().draft_previews.spread = Some(spread);
+    chat.conversations.entry(Some(document)).or_default().draft_previews.snapshots.push(spread);
     while chat.pending_attachment.is_some() {
         chat.tick(&mut editor, &ctx);
         if start.elapsed() > Duration::from_secs(45) { return Err("Image preview timed out".into()); }
@@ -5696,7 +5923,7 @@ pub fn settings_smoke(image: PathBuf, skill: Option<PathBuf>) -> Result<(), Box<
     let draft = &chat.conversations[&Some(document)];
     assert_eq!(draft.draft_previews.iter().count(),2);
     assert!(draft.image.is_none());
-    let preview = draft.draft_previews.selected.clone().ok_or("No thumbnail saved")?;
+    let preview = draft.draft_previews.snapshots.last().cloned().ok_or("No thumbnail saved")?;
     assert!(chat.media.as_mut().ok_or("No preview library")?.thumbnail(&ctx,&preview)?.size()[0] > 0);
     chat.submit(&editor,"Đây là kiểm tra kỹ thuật với một hình màu trơn. Hãy đọc tệp dao-dien-layout-demo-v11.md qua công cụ read_workflow_reference, ghi đúng tên bốn câu hỏi đạo diễn, rồi cho biết màu chính của ảnh riêng trong khung (ảnh gửi sau bản xem trang).".into(),false)?;
     wait(&mut chat,&mut editor,&ctx)?;
@@ -5884,7 +6111,7 @@ pub fn library_smoke(first: PathBuf, second: PathBuf) -> Result<(), Box<dyn std:
     let draft = chat.conversations.get_mut(&Some(document)).ok_or("No chat draft")?;
     assert_eq!(draft.draft_previews.references.len(),2);
     assert!(draft.image.is_none());
-    draft.draft_previews.spread = Some(spread);
+    draft.draft_previews.snapshots.push(spread);
     chat.submit(&editor,"Trả lời bằng tiếng Việt hai màu chính của ảnh Profile và Background lần lượt. Bỏ qua ảnh Trang đôi.".into(),false)?;
     wait(&mut chat,&mut editor,&ctx)?;
     let chat_state = &chat.conversations[&Some(document)];

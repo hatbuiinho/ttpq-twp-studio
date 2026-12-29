@@ -31,6 +31,7 @@ mod home;
 mod projects;
 mod file_previews;
 mod icons;
+mod clipboard;
 #[cfg(target_os = "macos")]
 mod mac_update;
 #[cfg(target_os = "windows")]
@@ -162,6 +163,26 @@ impl eframe::App for Studio {
             }
             if layout_dirty || photo_dirty {
                 self.navigate(Some(self.workspace), ctx);
+            } else {
+                // PhotoCraft would answer with the system's Quit, which this window turns into another close
+                // request, without end. Ask for its decision and let Studio's own window close.
+                use craft_photo::ui::shell::embed::CloseDecision;
+                match photocraft_ui_egui::discard_ui::close_decision(&mut self.photo) {
+                    CloseDecision::Close => {
+                        if self.workspace == Workspace::Photo { return; }
+                    }
+                    _ => {
+                        // It is still saving, printing or transforming, and closes the window when that ends.
+                        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        if self.workspace != Workspace::Photo {
+                            photo_workspace::configure_context(Workspace::Photo, ctx, &self.editor);
+                            self.workspace = Workspace::Photo;
+                        }
+                        self.navigate(Some(Workspace::Photo), ctx);
+                        return;
+                    }
+                }
             }
         }
         match self.workspace {
@@ -194,6 +215,7 @@ impl eframe::App for Studio {
         }
         if raw.viewport_id == egui::ViewportId::ROOT {
             studio_style::dismiss_popup_on_escape(ctx, &mut raw.events);
+            self.take_paste(ctx, &mut raw.events);
             self.chat.preview_input(&mut raw.events);
             if !self.chat.gallery_is_open() && let Some(viewer) = &self.pdf {
                 viewer.handle_wheel(ctx, &mut raw.events);
@@ -210,6 +232,8 @@ impl eframe::App for Studio {
             Some(Workspace::Photo) => self.photo.raw_input_hook(ctx, raw),
             None => photo_workspace::prepare_studio_input(ctx),
         }
+        // A ⌘V from an editor's native menu enters the input there.
+        if raw.viewport_id == egui::ViewportId::ROOT { self.take_paste(ctx, &mut raw.events); }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -277,6 +301,7 @@ impl eframe::App for Studio {
         {
             self.chat_visible = !self.chat_visible;
         }
+        let mut switched = None;
         if self.chat_visible {
             let max_width = (ui.available_width() * 0.6).clamp(295.0, 500.0);
             let panel = egui::Panel::right("ttpq_assistant_panel")
@@ -292,6 +317,12 @@ impl eframe::App for Studio {
                             ui.horizontal_wrapped(|ui| dev.toolbar(ui, blocker.as_deref()));
                         }
                     }
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    // Without native menus the bar across the top has these.
+                    self.chat.outer_hide = native_menu;
+                    if native_menu { switched = self.switcher(ui, &theme, true); }
+                    self.chat.photo_sources = (!self.show_home && self.workspace == Workspace::Photo)
+                        .then(|| photo_ai::sources(&self.photo));
                     self.chat.panel(ui, &mut self.editor, &ctx, self.workspace, &destinations)
                 });
             self.assistant_rect = Some(panel.response.rect);
@@ -308,7 +339,15 @@ impl eframe::App for Studio {
                     if icons::Icon::Panel.button(ui, "Hiện trợ lý · ⌘⇧K", theme.icon).clicked() {
                         self.chat_visible = true;
                     }
+                    if native_menu {
+                        ui.separator();
+                        switched = self.switcher(ui, &theme, false);
+                    }
                 });
+        }
+        if let Some(target) = switched {
+            if let Some(workspace) = target { next_workspace = workspace; }
+            self.navigate(target, &ctx);
         }
         #[cfg(all(debug_assertions, target_os = "macos"))]
         if ctx.current_pass_index() == 0 && let Some(stage) = self.combined_smoke {
@@ -357,15 +396,20 @@ impl eframe::App for Studio {
                 8 => {
                     assert!(self.editor.ui.about, "DesignCraft did not regain its native menu actions");
                     self.editor.ui.about = false;
-                    mac_menu::choose_workspace(2, 1).unwrap();
+                    mac_menu::choose_workspace(2, 3).unwrap();
                     self.combined_smoke = Some(9);
                 }
-                9 if self.show_home && mac_menu::verify_workspace_selection(1).is_ok() => {
-                    mac_menu::verify_studio_quit().unwrap();
-                    mac_menu::choose_home_settings().unwrap();
+                // Quit from Home has to work with PhotoCraft as the last editor too.
+                9 if self.workspace == Workspace::Photo && mac_menu::verify_workspace_selection(3).is_ok() => {
+                    mac_menu::choose_workspace(3, 1).unwrap();
                     self.combined_smoke = Some(10);
                 }
-                10 => {
+                10 if self.show_home && mac_menu::verify_workspace_selection(1).is_ok() => {
+                    mac_menu::verify_studio_quit().unwrap();
+                    mac_menu::choose_home_settings().unwrap();
+                    self.combined_smoke = Some(11);
+                }
+                11 => {
                     assert!(self.chat.settings_are_open(), "AppKit Studio Settings did not reach the chat settings window");
                     println!("PASS: Native menu actions reached both editors across workspace switches, Cmd+D reached PhotoCraft, and the Home menu opened Studio Settings.");
                     self.combined_smoke = None;
@@ -528,6 +572,8 @@ impl eframe::App for Studio {
         }
         self.chat.tick(&mut self.editor, &ctx);
         self.editor.show_file_dialogs(Some(&*frame));
+        let view = self.photo_ai.borrow_mut().take_view();
+        if let Some(photo_ai::View { title, path }) = view { self.chat.open_picture(title, path); }
         self.chat.preview_window(&ctx);
         self.chat.show_account_dialogs(&ctx, &self.editor);
         self.chat.chat_edit_window(&ctx);
@@ -582,6 +628,61 @@ impl Studio {
         }
         self.chat.dev_reload_blocker()
     }
+    /// Files and images pasted into a prompt become its attachments, not a layer or a frame.
+    fn take_paste(&mut self, ctx: &egui::Context, events: &mut Vec<egui::Event>) {
+        let chat = self.chat_visible && self.chat.composer_focused(ctx);
+        let photo = !chat && self.photo_ai.borrow().prompt_focused(ctx);
+        if !chat && !photo { return; }
+        let Some(pasted) = clipboard::take_paste(events) else { return };
+        if chat {
+            self.chat.paste(&self.editor, ctx, pasted);
+        } else {
+            self.photo_ai.borrow_mut().paste(&mut self.photo, ctx, pasted);
+        }
+    }
+
+    /// The way to Home, the editors and Studio's settings, across the top of the assistant or down its rail. Returns
+    /// the place to go to, with `None` for Home.
+    #[allow(clippy::option_option)]
+    fn switcher(
+        &mut self, ui: &mut egui::Ui, theme: &designcraft_ui_egui::theme::Tokens, wide: bool,
+    ) -> Option<Option<Workspace>> {
+        let here = (!self.show_home).then_some(self.workspace);
+        let mut target = None;
+        let mut places = |ui: &mut egui::Ui| {
+            for (place, name, hint, icon) in [
+                (None, "Trang chủ", "Trang chủ", icons::Icon::Home),
+                (Some(Workspace::Layout), "DesignCraft", "DesignCraft · Dàn trang", icons::Icon::Layout),
+                (Some(Workspace::Photo), "PhotoCraft", "PhotoCraft · Chỉnh ảnh", icons::Icon::Photo),
+            ] {
+                let current = here == place;
+                // Only the open place shows its name.
+                let named = wide && current;
+                let tint = if current { theme.accent } else { theme.icon };
+                let content = if named { icon.label(ui.ctx(), name, tint) } else { icon.glyph(ui.ctx(), tint, 16.0) };
+                let button = ui.add(egui::Button::selectable(current, content).min_size(egui::vec2(28.0, 28.0)));
+                button.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, current, name));
+                if button.on_hover_text(hint).clicked() { target = Some(place); }
+            }
+        };
+        let mut hide = false;
+        if wide {
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 28.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let can_hide = !self.chat.approval_pending();
+                hide = ui.add_enabled_ui(can_hide, |ui| icons::Icon::Panel.button(ui, "Ẩn trợ lý · ⌘⇧K", theme.icon)).inner.clicked();
+                if icons::Icon::Settings.button(ui, "Cài đặt TTPQ Studio", theme.icon).clicked() { self.chat.open_settings(); }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), places);
+            });
+        } else {
+            places(ui);
+            ui.separator();
+            if icons::Icon::Settings.button(ui, "Cài đặt TTPQ Studio", theme.icon).clicked() { self.chat.open_settings(); }
+        }
+        if hide { self.chat_visible = false; }
+        target
+    }
+
     fn navigate(&mut self, workspace: Option<Workspace>, ctx: &egui::Context) {
         self.set_home(workspace.is_none());
         self.chat.close_gallery();
@@ -832,6 +933,10 @@ impl Studio {
                 }
             }
             Some(chat::PanelAction::Hide) => self.chat_visible = false,
+            Some(chat::PanelAction::AttachPhoto(source)) => match photo_ai::snapshot(&self.photo, source) {
+                Ok(photo_ai::Snapshot { title, make }) => self.chat.attach_picture(&self.editor, ctx, title, make),
+                Err(error) => self.chat.report(error),
+            },
             None => {}
         }
     }

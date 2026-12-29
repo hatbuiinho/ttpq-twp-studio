@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use eframe::egui;
 
-use crate::{chat_files::RevealFile, media, studio_style};
+use crate::{icons::Icon, chat_files::RevealFile, media, studio_style};
 
 const MIN_ZOOM: f32 = 0.25;
 const MAX_ZOOM: f32 = 8.0;
@@ -29,11 +29,24 @@ pub struct ImagePreview {
     reveal_file: Option<RevealFile>,
     zoom: f32,
     view: Option<(egui::Vec2, egui::Rect)>,
+    /// What came of the last copy.
+    note: String,
+    /// It took the keyboard when it opened.
+    holds_keys: bool,
+}
+
+/// What the viewer asks its owner to do.
+#[derive(Default)]
+pub struct Reply {
+    pub close: bool,
+    pub reveal: Option<RevealFile>,
+    /// Copy the image in this file.
+    pub copy: Option<PathBuf>,
 }
 
 impl ImagePreview {
     pub fn new(image: media::Preview) -> Self {
-        Self { image, original: None, reveal_file: None, zoom: 1.0, view: None }
+        Self { image, original: None, reveal_file: None, zoom: 1.0, view: None, note: String::new(), holds_keys: false }
     }
 
     pub fn with_original(mut self, path: PathBuf) -> Self {
@@ -46,8 +59,10 @@ impl ImagePreview {
         self
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, library: Option<&mut media::Library>) -> (bool, Option<RevealFile>) {
-        let mut reveal = None;
+    pub fn note(&mut self, text: String) { self.note = text; }
+
+    pub fn show(&mut self, ctx: &egui::Context, library: Option<&mut media::Library>) -> Reply {
+        let mut reply = Reply::default();
         let screen = ctx.content_rect();
         let size = (screen.size() - egui::vec2(44.0, 84.0))
             .min(egui::vec2(860.0, 680.0))
@@ -55,10 +70,17 @@ impl ImagePreview {
         let response = egui::Modal::new(egui::Id::unique("chat_photo_viewer")).show(ctx, |ui| {
             studio_style::apply(ui, &designcraft_ui_egui::theme::Tokens::get(ctx));
             ui.set_width(size.x);
+            // The editors give ⌘C and their single-key tools to a focused text field. This unseen one keeps both here.
+            let keys = egui::Id::unique("chat_photo_keys");
+            let corner = egui::Rect::from_min_size(ui.max_rect().min, egui::Vec2::splat(1.0));
+            let mut unseen = ui.new_child(egui::UiBuilder::new().max_rect(corner));
+            unseen.set_opacity(0.0);
+            unseen.add(egui::TextEdit::singleline(&mut String::new()).id(keys).frame(egui::Frame::NONE).desired_width(1.0));
+            if !std::mem::replace(&mut self.holds_keys, true) || ui.memory(|memory| memory.focused().is_none()) { ui.memory_mut(|memory| memory.request_focus(keys)); }
             ui.horizontal(|ui| {
                 ui.add(egui::Label::new(&self.image.title).truncate());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("×").on_hover_text("Đóng · Esc").clicked() { ui.close(); }
+                    if Icon::Close.button(ui, "Đóng · Esc", designcraft_ui_egui::theme::Tokens::get(ctx).icon).clicked() { ui.close(); }
                 });
             });
             let mut fit = false;
@@ -74,10 +96,14 @@ impl ImagePreview {
                 if fit { self.zoom = 1.0; }
                 ui.separator();
                 let file = self.original.as_ref().unwrap_or(&self.image.path);
-                if ui.button("Mở ảnh").clicked() { media::open_external(file); }
-                if ui.button(RevealFile::LABEL).clicked() {
-                    reveal = Some(self.reveal_file.clone().unwrap_or_else(|| RevealFile::local(file.clone())));
+                let theme = designcraft_ui_egui::theme::Tokens::get(ctx);
+                let copy = Icon::Copy.button(ui, "Sao chép ảnh · ⌘C", theme.icon).clicked();
+                if copy || ui.input(|input| crate::clipboard::wants_copy(&input.events)) { reply.copy = Some(file.clone()); }
+                if Icon::Open.button(ui, "Mở ảnh", theme.icon).clicked() { media::open_external(file); }
+                if Icon::Folder.button(ui, RevealFile::LABEL, theme.icon).clicked() {
+                    reply.reveal = Some(self.reveal_file.clone().unwrap_or_else(|| RevealFile::local(file.clone())));
                 }
+                if !self.note.is_empty() { ui.weak(&self.note); }
             });
             ui.separator();
             ui.allocate_ui(egui::vec2(size.x, (size.y - 62.0).max(1.0)), |ui| {
@@ -88,7 +114,8 @@ impl ImagePreview {
                 }
             });
         });
-        (!response.should_close(), reveal)
+        reply.close = response.should_close();
+        reply
     }
 
     fn show_image(&mut self, ui: &mut egui::Ui, texture: &egui::TextureHandle, reset: bool) {

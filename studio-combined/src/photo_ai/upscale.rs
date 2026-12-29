@@ -4,6 +4,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use image::{GrayImage, RgbaImage, imageops};
@@ -126,6 +127,8 @@ impl Plan {
 pub struct Tiles {
     images: Vec<Option<Arc<RgbaImage>>>,
     pub errors: Vec<Option<String>>,
+    /// The time spent on all tiles so far, over every run.
+    took: Duration,
 }
 
 impl Tiles {
@@ -133,6 +136,7 @@ impl Tiles {
         Self {
             images: vec![None; total],
             errors: vec![None; total],
+            took: Duration::ZERO,
         }
     }
 }
@@ -142,7 +146,7 @@ pub fn run(
     plan: &Plan,
     retry: Option<(Tiles, usize)>,
     cancel: &AtomicBool,
-    progress: impl Fn(usize),
+    progress: impl Fn(usize, Duration),
 ) -> Batch {
     let (mut tiles, todo) = if let Some((tiles, index)) = retry {
         (tiles, vec![index])
@@ -179,6 +183,7 @@ pub fn run(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
+        let started = Instant::now();
         let result = generate_tile(
             request,
             plan.tiles[index],
@@ -187,6 +192,8 @@ pub fn run(
             overview.as_deref(),
             cancel,
         );
+        let took = started.elapsed();
+        tiles.took += took;
         match result {
             Ok(image) => {
                 tiles.images[index] = Some(Arc::new(image));
@@ -194,7 +201,7 @@ pub fn run(
             }
             Err(error) => tiles.errors[index] = Some(error),
         }
-        progress(tiles.images.iter().flatten().count());
+        progress(tiles.images.iter().flatten().count(), took);
     }
     if cancel.load(Ordering::Relaxed) {
         return Batch::default();
@@ -218,6 +225,7 @@ pub fn run(
             outputs: vec![Output {
                 bytes: layer.1,
                 layer: Ok(layer.0),
+                took: tiles.took,
             }],
             ..Default::default()
         },

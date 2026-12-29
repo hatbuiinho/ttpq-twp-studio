@@ -24,6 +24,13 @@ pub enum Icon {
     DharmaWheel,
     Panel,
     NewChat,
+    Settings,
+    Copy,
+    Select,
+    Layers,
+    Close,
+    ChevronDown,
+    ChevronRight,
 }
 
 impl Icon {
@@ -44,6 +51,13 @@ impl Icon {
             Self::Send => r#"<path d="M12 19V5m-6 6 6-6 6 6"/>"#,
             Self::Panel => r#"<path d="M4.5 6h15m-15 6h15m-15 6h15"/>"#,
             Self::NewChat => r#"<path d="M19.5 13v2.5a2 2 0 0 1-2 2H9l-4.5 3v-4A2 2 0 0 1 4 15V7a2 2 0 0 1 2-2h6m4-1v7m-3.5-3.5h7"/>"#,
+            Self::Settings => r#"<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-2.9 1.2v.2a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-2.9-1.2l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0-1.2-2.9H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.2-2.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 2.9-1.2V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 2.9 1.2l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0 1.2 2.9h.1a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/>"#,
+            Self::Copy => r#"<rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M5.5 15.5h-.4a1.6 1.6 0 0 1-1.6-1.6V5.1c0-.9.7-1.6 1.6-1.6h8.8c.9 0 1.6.7 1.6 1.6v.4"/>"#,
+            Self::Select => r#"<rect x="4" y="4" width="16" height="16" rx="2" stroke-dasharray="3.4 2.9"/>"#,
+            Self::Layers => r#"<path d="m12 3.8 8.4 4.4-8.4 4.4-8.4-4.4L12 3.8Zm-8.4 8.4 8.4 4.4 8.4-4.4M3.6 16l8.4 4.4 8.4-4.4"/>"#,
+            Self::Close => r#"<path d="m6.5 6.5 11 11m0-11-11 11"/>"#,
+            Self::ChevronDown => r#"<path d="m6 9.5 6 6 6-6"/>"#,
+            Self::ChevronRight => r#"<path d="m9.5 6 6 6-6 6"/>"#,
             Self::Stop => r#"<rect x="6.6" y="6.6" width="10.8" height="10.8" rx="1.6" stroke="none" fill="white"/>"#,
             Self::Shield => r#"<path d="m12 3 7 3v5c0 4.1-2.7 7.8-7 10-4.3-2.2-7-5.9-7-10V6l7-3Zm-3 9 2 2 4-4"/>"#,
             Self::Queue => r#"<path d="M4 6h15M4 11h11M4 16h7m6-2v7m-3.5-3.5h7"/>"#,

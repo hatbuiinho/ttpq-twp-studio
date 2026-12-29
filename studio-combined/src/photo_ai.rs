@@ -6,15 +6,17 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 mod bar;
 mod codex;
+mod copy;
 mod panel;
 mod pixels;
 mod references;
 mod review;
+mod styles;
 mod upscale;
 
 use codex::Codex;
@@ -22,6 +24,9 @@ use pixels::{
     byte, composite, decode_image, decode_png, edit_crop, finish_patch, frame_dimensions,
     generate_edit, generate_new, limit_size, make_layer, rewrite_prompt, selection_bounds,
 };
+
+pub use copy::{Snapshot, Source, Sources, snapshot, sources};
+pub use references::View;
 
 use eframe::egui;
 use photocraft_color::PixelFormat;
@@ -42,8 +47,6 @@ type SelectionSize = (Weak<Document>, Option<(u32, u32)>);
 pub struct Editor {
     /// On a narrow canvas: PhotoCraft's own selection controls show in place of the prompt.
     native_tools: bool,
-    /// The character list of the bar's prompt is open.
-    bar_mention: bool,
     /// Where the panel last stood on screen.
     panel_rect: Option<egui::Rect>,
     footer_height: f32,
@@ -65,7 +68,17 @@ pub struct Editor {
     aspect: Aspect,
     settings: Option<Preferences>,
     preferences_dirty: bool,
+    /// The style being written in the panel.
+    style_draft: Option<styles::Draft>,
+    /// The panel asks whether to delete the picked style.
+    style_delete: bool,
     optimize: Option<Optimization>,
+    /// A picture to open in Studio's viewer.
+    view: Option<references::View>,
+    copier: crate::clipboard::Copier,
+    /// What `copier` works on, as the note says it.
+    copied: &'static str,
+    note: Option<copy::Note>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -163,7 +176,10 @@ struct Preferences {
     profile_folder: Option<PathBuf>,
     recent: Vec<String>,
     use_style: bool,
+    /// The one unnamed style of earlier versions. Reading turns it into a saved style.
+    #[serde(skip_serializing_if = "String::is_empty")]
     style: String,
+    styles: styles::Styles,
 }
 
 impl Preferences {
@@ -174,8 +190,14 @@ impl Preferences {
     fn load() -> Self {
         Self::path()
             .and_then(|path| std::fs::read(path).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .and_then(|bytes| Self::parse(&bytes).ok())
             .unwrap_or_default()
+    }
+
+    fn parse(bytes: &[u8]) -> serde_json::Result<Self> {
+        let mut read: Self = serde_json::from_slice(bytes)?;
+        read.styles.adopt(&std::mem::take(&mut read.style));
+        Ok(read)
     }
 
     fn save(&self) -> Result<()> {
@@ -202,11 +224,7 @@ impl Preferences {
         if !self.use_style {
             return prompt.to_owned();
         }
-        let style = if self.style.trim().is_empty() {
-            "Painterly comic illustration with natural directional lighting, warm muted midtones, readable silhouettes and restrained linework."
-        } else {
-            self.style.trim()
-        };
+        let style = self.styles.text();
         format!("{prompt}\nStyle guidance where compatible with the request: {style}")
     }
 }
@@ -281,12 +299,15 @@ struct Job {
     request: Request,
     work: Option<Running>,
     made: usize,
+    /// How long each finished image of this run took.
+    times: Vec<Duration>,
     retry: Option<(upscale::Tiles, usize)>,
 }
 
 struct Running {
+    started: Instant,
     cancel: Arc<AtomicBool>,
-    progress: mpsc::Receiver<usize>,
+    progress: mpsc::Receiver<Made>,
     receive: mpsc::Receiver<Batch>,
 }
 
@@ -294,6 +315,12 @@ impl Drop for Running {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
+}
+
+/// One more image of a run is finished: how many are, and how long this one took.
+struct Made {
+    made: usize,
+    took: Duration,
 }
 
 #[derive(Default)]
@@ -314,6 +341,10 @@ struct Completed {
     review: Option<review::Review>,
     recovered: Vec<Vec<u8>>,
     retry: Option<upscale::Tiles>,
+    /// How long each returned image took.
+    times: Vec<Duration>,
+    /// How long the whole run took, failed images included.
+    took: Duration,
 }
 
 const MAX_JOBS: usize = 8;
@@ -323,6 +354,18 @@ const HISTORY: usize = 5;
 struct Output {
     bytes: Vec<u8>,
     layer: Result<Layer>,
+    took: Duration,
+}
+
+/// A running time as a clock shows it: 0:48, 12:05 or 1:02:05.
+fn clock(time: Duration) -> String {
+    let seconds = time.as_secs();
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours == 0 {
+        format!("{minutes}:{seconds:02}")
+    } else {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    }
 }
 
 impl Editor {
@@ -515,6 +558,7 @@ impl Editor {
             request,
             work: None,
             made: 0,
+            times: Vec::new(),
             retry: None,
         });
         self.pump(ctx);
@@ -537,8 +581,8 @@ impl Editor {
             let (progress_tx, progress) = mpsc::channel();
             let (send, receive) = mpsc::channel();
             thread::spawn(move || {
-                let mut batch = run_batch(&request, retry, &cancelled, |done| {
-                    let _ = progress_tx.send(done);
+                let mut batch = run_batch(&request, retry, &cancelled, |made, took| {
+                    let _ = progress_tx.send(Made { made, took });
                     repaint.request_repaint();
                 });
                 batch.previews = batch
@@ -550,6 +594,7 @@ impl Editor {
                 repaint.request_repaint();
             });
             job.work = Some(Running {
+                started: Instant::now(),
                 cancel,
                 progress,
                 receive,
@@ -557,7 +602,36 @@ impl Editor {
         }
     }
 
+    /// Whether the keyboard is in one of AI Studio's prompts.
+    pub fn prompt_focused(&self, ctx: &egui::Context) -> bool {
+        let focused = ctx.memory(|memory| memory.focused());
+        focused.is_some_and(|id| [panel::PROMPT, bar::PROMPT].map(egui::Id::unique).contains(&id))
+    }
+
+    /// Adds files or an image pasted into a prompt to the references.
+    pub fn paste(&mut self, photo: &mut PhotocraftApp, ctx: &egui::Context, pasted: crate::clipboard::Pasted) {
+        if self.rerun.is_some() {
+            self.fail("Lượt chạy lại dùng tham chiếu cũ. Quay về ảnh hiện tại để thêm ảnh.");
+            return;
+        }
+        match self.references.paste(ctx, pasted) {
+            Ok(()) => self.say("Đã thêm ảnh tham chiếu."),
+            Err(error) => self.fail(error),
+        }
+        // The references show in the panel only.
+        if !photocraft_ui_egui::image_task_panel::shown(photo) {
+            self.open_panel(photo, ctx);
+        }
+        ctx.request_repaint();
+    }
+
+    /// The picture the user clicked, once.
+    pub fn take_view(&mut self) -> Option<View> {
+        self.view.take()
+    }
+
     pub fn tick(&mut self, photo: &mut PhotocraftApp, ctx: &egui::Context) {
+        self.poll_copy(ctx);
         if let Some(work) = &self.optimize {
             let result = match work.receive.try_recv() {
                 Ok(result) => Some(result),
@@ -590,8 +664,9 @@ impl Editor {
         let mut finished = Vec::new();
         for (index, job) in self.jobs.iter_mut().enumerate() {
             let Some(work) = &job.work else { continue };
-            if let Some(count) = work.progress.try_iter().last() {
-                job.made = count;
+            for step in work.progress.try_iter() {
+                job.made = step.made;
+                job.times.push(step.took);
             }
             match work.receive.try_recv() {
                 Ok(batch) => finished.push((index, batch)),
@@ -612,15 +687,37 @@ impl Editor {
                 .as_ref()
                 .is_some_and(|work| work.cancel.load(Ordering::Relaxed))
             {
-                self.say("Đã hủy.");
+                self.say(format!("Đã hủy sau {}.", clock(job.elapsed())));
             } else {
-                self.apply_batch(photo, job.request, batch);
+                let took = job.elapsed();
+                self.apply_batch(photo, job.request, batch, took);
             }
         }
         self.pump(ctx);
+        self.keep_clocks_running(ctx);
     }
 
-    fn apply_batch(&mut self, photo: &mut PhotocraftApp, request: Request, batch: Batch) {
+    /// Draws again when a running job's clock shows its next second.
+    fn keep_clocks_running(&self, ctx: &egui::Context) {
+        let next = self
+            .jobs
+            .iter()
+            .filter_map(|job| job.work.as_ref())
+            .map(|work| 1000 - work.started.elapsed().subsec_millis())
+            .min();
+        if let Some(next) = next {
+            ctx.request_repaint_after(Duration::from_millis(u64::from(next) + 5));
+        }
+    }
+
+    fn apply_batch(
+        &mut self,
+        photo: &mut PhotocraftApp,
+        request: Request,
+        batch: Batch,
+        took: Duration,
+    ) {
+        let times = batch.outputs.iter().map(|output| output.took).collect();
         let mut layers = Vec::new();
         let mut thumbs = Vec::new();
         let mut successful = Vec::new();
@@ -631,7 +728,7 @@ impl Editor {
             match output.layer {
                 Ok(layer) => {
                     layers.push(layer);
-                    thumbs.push(review::Thumb::new(preview));
+                    thumbs.push(review::Thumb::new(preview, output.took));
                     successful.push(output.bytes);
                 }
                 Err(error) => {
@@ -711,6 +808,8 @@ impl Editor {
                 review,
                 recovered,
                 retry: batch.retry,
+                times,
+                took,
             },
         );
         self.completed.truncate(HISTORY);
@@ -721,7 +820,7 @@ fn run_batch(
     request: &Request,
     retry: Option<(upscale::Tiles, usize)>,
     cancel: &AtomicBool,
-    progress: impl Fn(usize),
+    progress: impl Fn(usize, Duration),
 ) -> Batch {
     if let Some(plan) = &request.plan {
         return upscale::run(request, plan, retry, cancel, progress);
@@ -731,6 +830,7 @@ fn run_batch(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
+        let started = Instant::now();
         let output = if request.mode == Mode::New {
             generate_new(
                 &request.source,
@@ -751,11 +851,12 @@ fn run_batch(
                 cancel,
             )
         };
+        let took = started.elapsed();
         match output {
-            Ok(output) => batch.outputs.push(output),
+            Ok(output) => batch.outputs.push(Output { took, ..output }),
             Err(error) => batch.errors.push(error),
         }
-        progress(index + 1);
+        progress(index + 1, took);
     }
     batch
 }
@@ -844,6 +945,8 @@ mod tests {
     use image::{GrayImage, Luma, Rgba, RgbaImage};
     use photocraft_geom::Rect;
     use serde_json::json;
+
+    const TOOK: Duration = Duration::from_secs(48);
 
     fn new_photo() -> Box<PhotocraftApp> {
         PhotocraftApp::new(photocraft_engine::Session::new(), Default::default())
@@ -937,6 +1040,7 @@ mod tests {
                 .map(|_| Output {
                     bytes: vec![8, 9],
                     layer: Ok(patch()),
+                    took: TOOK,
                 })
                 .collect(),
             ..Default::default()
@@ -965,12 +1069,22 @@ mod tests {
             .unwrap();
         let before = layers(&photo);
         let mut ui = Editor::default();
-        ui.apply_batch(&mut photo, request(original, 1), batch(1));
+        ui.apply_batch(&mut photo, request(original, 1), batch(1), TOOK);
         let after = layers(&photo);
         assert_eq!(after[..before.len()], before);
         assert_eq!(after.len(), before.len() + 1);
         assert!(ui.completed[0].changed && !ui.failed);
         assert!(ui.completed[0].recovered.is_empty());
+        assert_eq!(ui.completed[0].times, [TOOK]);
+    }
+
+    #[test]
+    fn photo_ai_clock_counts_minutes_and_hours() {
+        let at = |seconds| clock(Duration::from_secs(seconds));
+        assert_eq!(
+            [at(0), at(48), at(725), at(3725)],
+            ["0:00", "0:48", "12:05", "1:02:05"]
+        );
     }
 
     #[test]
@@ -981,7 +1095,7 @@ mod tests {
             .unwrap();
         let before = layers(&photo);
         let mut ui = Editor::default();
-        ui.apply_batch(&mut photo, request(original, 1), batch(1));
+        ui.apply_batch(&mut photo, request(original, 1), batch(1), TOOK);
         assert_eq!(layers(&photo), before);
         assert_eq!(ui.completed[0].recovered, vec![vec![8, 9]]);
         assert!(ui.failed && ui.open_review(&photo).is_none());
@@ -994,7 +1108,7 @@ mod tests {
         let (mut photo, original) = document(70, 80);
         let before = layers(&photo);
         let mut ui = Editor::default();
-        ui.apply_batch(&mut photo, request(original, 3), batch(3));
+        ui.apply_batch(&mut photo, request(original, 3), batch(3), TOOK);
         let shown = |ui: &Editor, photo: &PhotocraftApp| {
             let doc = &photo.session.active().unwrap().doc;
             ui.completed[0].review.as_ref().unwrap().shown(doc)
@@ -1024,6 +1138,7 @@ mod tests {
                 ..request(target, 1)
             },
             batch(1),
+            TOOK,
         );
         assert_eq!(layers(&photo).len(), count + 1);
         ui.review_step(&mut photo, &ctx, 0, Step::Discard);
@@ -1066,10 +1181,12 @@ mod tests {
                     .map(|_| Output {
                         bytes: vec![],
                         layer: Ok(patch()),
+                        took: TOOK,
                     })
                     .collect(),
                 ..Default::default()
             },
+            TOOK,
         );
         let layers = &photo.session.active().unwrap().doc.layers;
         assert_eq!(layers.len(), count + 1);

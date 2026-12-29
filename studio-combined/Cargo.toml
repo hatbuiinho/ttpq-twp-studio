@@ -21,6 +21,8 @@ dirs = "7"
 designcraft-images = { path = "../upstream/crates/images" }
 designcraft-engine = { path = "../upstream/crates/engine" }
 designcraft-ui-egui = { path = "../upstream/crates/ui-egui" }
+designcraft-doc = { path = "../upstream/crates/doc" }
+designcraft-render = { path = "../upstream/crates/render" }
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "wgpu", "clipboard"] }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }

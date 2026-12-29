@@ -11,7 +11,7 @@ index 4234894356..19f4e93958 100644
      (&["Window"], "Brushes", None, "window.panel.brushes"),
      (&["Window"], "Channels", None, "window.panel.channels"),
 diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
-index 4fe969f0bd..aab8a62c7e 100644
+index 4fe969f0bd..71a3eec48c 100644
 --- a/crates/ui-egui/src/app.rs
 +++ b/crates/ui-egui/src/app.rs
 @@ -120,6 +120,7 @@ impl PhotocraftApp {
@@ -22,6 +22,35 @@ index 4fe969f0bd..aab8a62c7e 100644
              #[cfg(not(target_arch = "wasm32"))]
              perf_report: Default::default(),
              #[cfg(not(target_arch = "wasm32"))]
+@@ -388,6 +389,7 @@ impl eframe::App for PhotocraftApp {
+     /// Drain the platform's tablet reader (WinTab, Wayland) before the frame's input is processed.
+     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+         let frame_start = gpu_canvas::now_ms();
++        self.framework.host_typing = crate::shortcut_dispatch::typing_in_host_field(ctx, raw_input);
+         let brush_repeats = crate::shortcut_dispatch::brush_shortcut_repeats(self, raw_input);
+         self.framework_before_input_with_repeat(ctx, brush_repeats);
+         #[cfg(not(target_arch = "wasm32"))]
+diff --git a/crates/ui-egui/src/app/framework.rs b/crates/ui-egui/src/app/framework.rs
+index 9452173499..96f472e28b 100644
+--- a/crates/ui-egui/src/app/framework.rs
++++ b/crates/ui-egui/src/app/framework.rs
+@@ -178,6 +178,8 @@ pub struct Framework {
+     /// The key presses the runtime did not run because the app's own state of the command disables it, since
+     /// `shortcuts::handle` last ran: it says why on the status bar.
+     pub(crate) declined: Vec<Fired>,
++    /// The coming frame's keys type into a text field an embedding host drew, so no command runs in it.
++    pub(crate) host_typing: bool,
+     /// Whether a component refused its input in the frames since the last alert: the frame plays
+     /// its alert once.
+     pub(crate) refused: bool,
+@@ -502,6 +504,7 @@ impl Framework {
+             files,
+             fired: Vec::new(),
+             declined: Vec::new(),
++            host_typing: false,
+             refused: false,
+             delivered: Vec::new(),
+             windows: Default::default(),
 diff --git a/crates/ui-egui/src/canvas/document_display.rs b/crates/ui-egui/src/canvas/document_display.rs
 index 1f20af4297..9b6cb3ed7b 100644
 --- a/crates/ui-egui/src/canvas/document_display.rs
@@ -94,10 +123,10 @@ index 0000000000..ff700955e5
 +    app.services.image_task_panel = Some(panel);
 +}
 diff --git a/crates/ui-egui/src/input/shortcut_dispatch.rs b/crates/ui-egui/src/input/shortcut_dispatch.rs
-index 04c7c25458..195d5def9d 100644
+index 04c7c25458..2ac9875660 100644
 --- a/crates/ui-egui/src/input/shortcut_dispatch.rs
 +++ b/crates/ui-egui/src/input/shortcut_dispatch.rs
-@@ -1091,6 +1091,24 @@ pub(crate) fn record_chrome_toggles(ctx: &egui::Context, toggles: &[(egui::Viewp
+@@ -1091,6 +1091,38 @@ pub(crate) fn record_chrome_toggles(ctx: &egui::Context, toggles: &[(egui::Viewp
      }
  }
  
@@ -107,10 +136,7 @@ index 04c7c25458..195d5def9d 100644
 +/// still run. Releases stay: they end what a press before the focus started.
 +pub(crate) fn leave_to_host_field(ctx: &egui::Context, fired: &mut Vec<Fired>) {
 +    let keyed = |f: &Fired| f.source == FireSource::Key && f.phase != FirePhase::Release;
-+    if !fired.iter().any(keyed) || !ctx.text_edit_focused() {
-+        return;
-+    }
-+    if !craft::ui::runtime::focus::focused_rec(ctx).is_some_and(|rec| rec.stop.automatic()) {
++    if !fired.iter().any(keyed) || !host_field_focused(ctx) {
 +        return;
 +    }
 +    fired.retain(|f| {
@@ -119,23 +145,44 @@ index 04c7c25458..195d5def9d 100644
 +    });
 +}
 +
++/// Whether this frame's input types into an embedding host's text field. The runtime runs some commands itself and fires
++/// nothing for them (F's screen modes, the canvas's view keys), so [`leave_to_host_field`] never sees those, and it reads
++/// a chord from the typed text alone too. No command runs in such a frame (`menus::command_gate`).
++pub(crate) fn typing_in_host_field(ctx: &egui::Context, raw: &egui::RawInput) -> bool {
++    let types = |event: &egui::Event| match event {
++        egui::Event::Text(_) | egui::Event::Ime(_) => true,
++        egui::Event::Key { pressed, modifiers, .. } => *pressed && !modifiers.command && !modifiers.ctrl,
++        _ => false,
++    };
++    raw.events.iter().any(types) && host_field_focused(ctx)
++}
++
++/// Whether the keyboard is in an egui text field the host drew, not in one of the runtime's components.
++fn host_field_focused(ctx: &egui::Context) -> bool {
++    ctx.text_edit_focused() && craft::ui::runtime::focus::focused_rec(ctx).is_some_and(|rec| rec.stop.automatic())
++}
++
  /// Runs the commands the runtime's keys and surfaces fired, in the order they fired. The caller passes the
  /// commands of its own pass only (`shortcuts::handle` takes them from the framework state), so a second pass in
  /// one frame applies no command twice.
 diff --git a/crates/ui-egui/src/input/shortcuts.rs b/crates/ui-egui/src/input/shortcuts.rs
-index 978dc6fca4..d5d4615c67 100644
+index 978dc6fca4..773051f90e 100644
 --- a/crates/ui-egui/src/input/shortcuts.rs
 +++ b/crates/ui-egui/src/input/shortcuts.rs
-@@ -403,7 +403,8 @@ pub fn clipboard_keys(ctx: &egui::Context, typing: bool, raw: &mut egui::RawInpu
+@@ -403,8 +403,11 @@ pub fn clipboard_keys(ctx: &egui::Context, typing: bool, raw: &mut egui::RawInpu
  /// so a second pass in one frame runs only what its own input fired. The main window runs no shortcuts while the
  /// screen color picker is open.
  pub fn handle(app: &mut PhotocraftApp, ctx: &egui::Context) {
 -    let fired = std::mem::take(&mut app.framework.fired);
+-    let declined = std::mem::take(&mut app.framework.declined);
 +    let mut fired = std::mem::take(&mut app.framework.fired);
 +    crate::shortcut_dispatch::leave_to_host_field(ctx, &mut fired);
-     let declined = std::mem::take(&mut app.framework.declined);
++    let mut declined = std::mem::take(&mut app.framework.declined);
++    // Typing in a host's field declines every command, with nothing to report.
++    crate::shortcut_dispatch::leave_to_host_field(ctx, &mut declined);
      if crate::screen_picker::busy(app) {
          return;
+     }
 diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
 index c70c0c5d90..15563fe184 100644
 --- a/crates/ui-egui/src/lib.rs
@@ -157,6 +204,49 @@ index c70c0c5d90..15563fe184 100644
      /// A waited automation request for View Full Screen, taken by its notice when that command opens it.
      #[cfg(not(target_arch = "wasm32"))]
      pub(crate) full_screen_wait_reply: Option<std::sync::mpsc::Sender<ControlResponse>>,
+diff --git a/crates/ui-egui/src/menus.rs b/crates/ui-egui/src/menus.rs
+index 1bbdb613dc..a148b16adf 100644
+--- a/crates/ui-egui/src/menus.rs
++++ b/crates/ui-egui/src/menus.rs
+@@ -5,7 +5,7 @@ use std::sync::Arc;
+ use craft::keymap::CommandRef;
+ use craft::menu::{Gate, ModalRules, PendingRule};
+ use craft::ui::contract::MemoProps;
+-use craft::ui::runtime::commands::{CommandGate, CommandSet as _, EditCommands};
++use craft::ui::runtime::commands::{CommandGate, CommandSet as _, EditCommands, GateDecision};
+ use craft::ui::runtime::derived::derived;
+ use serde_json::{Value, json};
+ 
+@@ -128,10 +128,17 @@ pub(crate) fn command_gate(app: &PhotocraftApp) -> CommandGate {
+     let dialog_steps = app.dialog_open() && !crate::prefs_ui::recording(app);
+     let perspective = crate::perspective_crop_ui::menu_document(app).is_some();
+     let dialog = app.dialog_open();
+-    CommandGate::new(GateProps { gate, rules, refused, dialog_steps, perspective, dialog }, |props, command| {
+-        (props.dialog_steps && is_dialog_step(command))
++    let host_typing = app.framework.host_typing;
++    CommandGate::with_decision(GateProps { gate, rules, refused, dialog_steps, perspective, dialog, host_typing }, |props, command| {
++        let allowed = (props.dialog_steps && is_dialog_step(command))
+             || (props.dialog && !is_dialog_step(command) && EditCommands::ALL.iter().any(|edit| edit.id() == command.id.as_str()))
+-            || gated(&props.gate, &props.rules, &props.refused, props.perspective, command)
++            || gated(&props.gate, &props.rules, &props.refused, props.perspective, command);
++        match (allowed, props.host_typing) {
++            (false, _) => GateDecision::Block,
++            // The controls keep their look: only the typed keys must not reach the commands.
++            (true, true) => GateDecision::Modal,
++            (true, false) => GateDecision::Allow,
++        }
+     })
+ }
+ 
+@@ -145,6 +152,8 @@ struct GateProps {
+     perspective: bool,
+     /// A dialog is open: the framework's edit commands are the focused text field's or refused by the runtime.
+     dialog: bool,
++    /// The frame's keys type into a text field of the embedding host.
++    host_typing: bool,
+ }
+ 
+ /// Whether `command` is the framework's Undo or Redo, which a dialog's own history takes.
 diff --git a/crates/ui-egui/src/menus/facts.rs b/crates/ui-egui/src/menus/facts.rs
 index fb2bf7231c..9385eacf6e 100644
 --- a/crates/ui-egui/src/menus/facts.rs

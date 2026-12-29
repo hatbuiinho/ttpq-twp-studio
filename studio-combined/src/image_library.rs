@@ -16,12 +16,15 @@ impl Entry {
         self.path.file_name().and_then(|name| name.to_str()).unwrap_or("Ảnh")
     }
 
-    pub fn location(&self) -> String {
+    pub fn location(&self) -> String { format!("{} · {}", self.kind, self.folder()) }
+
+    /// The folder it lies in, from the one the user chose.
+    pub fn folder(&self) -> String {
         let root = self.root.file_name().unwrap_or(self.root.as_os_str()).to_string_lossy();
         let sub = self.path.parent().and_then(|p| p.strip_prefix(&self.root).ok());
         match sub {
-            Some(sub) if !sub.as_os_str().is_empty() => format!("{} · {root}/{}", self.kind, sub.display()),
-            _ => format!("{} · {root}", self.kind),
+            Some(sub) if !sub.as_os_str().is_empty() => format!("{root}/{}", sub.display()),
+            _ => root.into_owned(),
         }
     }
 }
@@ -62,6 +65,8 @@ impl Index {
             Err(mpsc::TryRecvError::Empty) => {}
         }
     }
+
+    pub fn has(&self, kind: &str) -> bool { self.entries.iter().any(|entry| entry.kind == kind) }
 
     pub fn scanning(&self) -> bool { self.scan.is_some() }
 

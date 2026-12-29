@@ -7,6 +7,9 @@ use eframe::egui;
 use image::{DynamicImage, ImageFormat, ImageReader, RgbaImage};
 use serde_json::json;
 
+/// The longest side of an attached picture.
+const SIDE: u32 = 1600;
+
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug)]
@@ -70,9 +73,22 @@ fn read(path: &Path) -> Result<DynamicImage, String> {
     reader.decode().map_err(|e| e.to_string())
 }
 
+/// The image in a file at its full size. For a PSD, its flattened picture.
+pub fn original(path: &Path) -> Result<DynamicImage, String> {
+    if !crate::psd::is_psd(path) { return read(path); }
+    let folder = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let flat = crate::psd::preview_image(path, folder.path())?;
+    image::load_from_memory(&flat).map_err(|error| error.to_string())
+}
+
+/// Keeps a picture made in an editor, or pasted, as an attachment.
+pub fn snapshot(image: RgbaImage, directory: &Path, title: String) -> Result<Preview, String> {
+    save(DynamicImage::ImageRgba8(image), directory, title)
+}
+
 fn save(image: DynamicImage, directory: &Path, title: String) -> Result<Preview, String> {
     let path = directory.join(format!("{}.png", NEXT.fetch_add(1, Ordering::Relaxed)));
-    let image = image.thumbnail(1600,1600);
+    let image = if image.width().max(image.height()) > SIDE { image.thumbnail(SIDE, SIDE) } else { image };
     let size = egui::vec2(image.width() as f32,image.height() as f32);
     image.save_with_format(&path, ImageFormat::Png).map_err(|e| e.to_string())?;
     Ok(Preview {title,path,size})
@@ -89,7 +105,6 @@ pub fn attachment(path: &Path, directory: &Path) -> Result<Preview, String> {
 }
 
 pub struct SelectedImage {
-    id: u64,
     asset: std::sync::Arc<designcraft_engine::doc::Asset>,
 }
 
@@ -100,7 +115,7 @@ impl SelectedImage {
         let graphic = state.doc.item(*id)?.graphic()?;
         let asset = state.doc.assets.get(&graphic.asset)?;
         asset.pixels?;
-        Some(Self { id:id.0, asset:asset.clone() })
+        Some(Self { asset:asset.clone() })
     }
 
     pub fn preview(self, directory: &Path) -> Result<Preview, String> {
@@ -113,8 +128,40 @@ impl SelectedImage {
         };
         let image = designcraft_images::decode_rgba(bytes.as_slice()).ok_or("Không đọc được ảnh trong khung đã chọn.")?;
         let quality = if proxy { " · bản xem trước" } else { "" };
-        save(DynamicImage::ImageRgba8(image), directory, format!("Ảnh khung {}{quality} · {}", self.id, self.asset.name))
+        save(DynamicImage::ImageRgba8(image), directory, format!("Ảnh gốc trong khung{quality} · {}", self.asset.name))
     }
+}
+
+/// What the page shows inside the selected frames: their pictures and the text in and over them.
+pub fn selected_frames(editor: &mut DesignApp, directory: &Path) -> Result<Preview, String> {
+    use designcraft_doc::SpreadRef;
+    use designcraft_render::{Placed, RenderOptions};
+
+    let state = editor.session.active().ok_or("Hãy mở một trang tài liệu.")?;
+    let doc = &state.doc;
+    let mut area: Option<(SpreadRef, kurbo::Rect)> = None;
+    for &id in &state.selection.items {
+        let Some((place, item)) = doc.find(id).and_then(|place| doc.item_at(&place).map(|item| (place.clone(), item))) else { continue };
+        let bounds = doc.parent_xf(&place).transform_rect_bbox(item.bounds());
+        area = Some(match area {
+            None => (place.spread, bounds),
+            Some((spread, rect)) if spread == place.spread => (spread, rect.union(bounds)),
+            Some(_) => return Err("Các khung đang chọn nằm ở nhiều trang đôi. Hãy chọn khung trên cùng một trang đôi.".into()),
+        });
+    }
+    let (spread, rect) = area.ok_or("Chọn một khung trên trang trước.")?;
+    let longest = rect.width().max(rect.height());
+    if !longest.is_finite() || longest <= 0.0 { return Err("Khung đang chọn chưa có kích thước.".into()); }
+    let scale = (f64::from(SIDE) / longest).min(4.0);
+    let side = |length: f64| (length * scale).round().max(1.0) as u32;
+    let size = (side(rect.width()), side(rect.height()));
+    let view = kurbo::Affine::scale(scale) * kurbo::Affine::translate(-rect.origin().to_vec2());
+    let placed = [Placed { spread, xf: kurbo::Affine::IDENTITY }];
+    let options = RenderOptions { background: Some([255; 4]), printing_only: true, ..Default::default() };
+    let title = format!("Khung đang chọn · {}", doc.title);
+    let drawn = editor.canvas.renderer.render(doc, &editor.session.cache, &placed, size, view, &options);
+    let image = RgbaImage::from_raw(drawn.width, drawn.height, drawn.to_straight()).ok_or("Không chụp được khung đang chọn.")?;
+    snapshot(image, directory, title)
 }
 
 pub fn spread(editor: &mut DesignApp, ctx: &egui::Context, directory: &Path, title: &str) -> Result<Preview, String> {

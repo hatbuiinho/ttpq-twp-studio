@@ -427,6 +427,22 @@ impl HomeBar {
         let app = add_submenu("TTPQ Studio");
         add(&app, "Cài đặt…", ",", 1);
         app.addItem(&NSMenuItem::separatorItem(thread));
+        // The system's own commands go to the application or the window in front.
+        let system = |menu: &NSMenu, title: &str, key: &str, action, modifiers| {
+            // SAFETY: AppKit implements these selectors, which take the sending menu item.
+            let item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(thread), &NSString::from_str(title), Some(action), &NSString::from_str(key),
+                )
+            };
+            item.setKeyEquivalentModifierMask(modifiers);
+            menu.addItem(&item);
+        };
+        let command = NSEventModifierFlags::Command;
+        system(&app, "Ẩn TTPQ Studio", "h", sel!(hide:), command);
+        system(&app, "Ẩn ứng dụng khác", "h", sel!(hideOtherApplications:), command | NSEventModifierFlags::Option);
+        system(&app, "Hiện tất cả", "", sel!(unhideAllApplications:), command);
+        app.addItem(&NSMenuItem::separatorItem(thread));
         // WorkspaceMenu attaches the shared Quit action when this bar becomes active.
         let quit = NSMenuItem::new(thread);
         app.addItem(&quit);
@@ -434,6 +450,9 @@ impl HomeBar {
         add(&file, "Mở tài liệu dàn trang…", "o", 2);
         add(&file, "Mở ảnh hoặc PSD…", "", 3);
         add(&file, "Mở PDF…", "", 4);
+        let window = add_submenu("Cửa sổ");
+        system(&window, "Thu nhỏ", "m", sel!(performMiniaturize:), command);
+        system(&window, "Phóng to", "", sel!(performZoom:), command);
         Self { bar, target }
     }
 }

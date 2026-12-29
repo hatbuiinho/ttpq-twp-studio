@@ -84,6 +84,34 @@ pub(crate) fn dialog_header(ui: &mut egui::Ui, title: &str, width: f32) {
     });
 }
 
+/// The square picture in front of a list row, cropped to fill it. Its room stays the same until it is loaded.
+pub(crate) fn row_picture(texture: Option<&egui::TextureHandle>, side: f32) -> egui::Atom<'static> {
+    use egui::AtomExt as _;
+    let room = egui::Vec2::splat(side);
+    let Some(texture) = texture else { return "".atom_size(room) };
+    let size = texture.size_vec2();
+    let part = egui::Vec2::splat(size.min_elem()) / size;
+    egui::Image::new((texture.id(), room))
+        .uv(egui::Rect::from_center_size(egui::pos2(0.5, 0.5), part))
+        .corner_radius(4.0)
+        .atom_size(room)
+}
+
+/// Lets the list of a completion field `id` take a new height for its `rows`. Otherwise it keeps the height of its
+/// earlier rows, so it stays short when more of them match.
+pub(crate) fn fit_completions(ctx: &egui::Context, id: egui::Id, rows: usize) {
+    let seen = id.with("completion_rows");
+    let last = ctx.data(|data| data.get_temp::<usize>(seen));
+    if last == Some(rows) { return; }
+    ctx.data_mut(|data| data.insert_temp(seen, rows));
+    let popup = id.with("completion_popup");
+    if let Some(mut state) = egui::AreaState::load(ctx, popup) {
+        state.size = None;
+        let layer = egui::LayerId::new(egui::PopupKind::Popup.order(), popup);
+        ctx.memory_mut(|memory| memory.areas_mut().set_state(layer, state));
+    }
+}
+
 pub(crate) fn dismiss_popup_on_escape(ctx: &egui::Context, events: &mut Vec<egui::Event>) {
     if !egui::Popup::is_any_open(ctx) { return; }
     let dismiss = events.iter().any(|event| matches!(event,

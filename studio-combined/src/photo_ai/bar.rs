@@ -1,6 +1,6 @@
 //! The one-row controls on PhotoCraft's contextual task bar: prompt, progress, or the result under review.
 
-use std::sync::atomic::Ordering;
+use std::{sync::atomic::Ordering, time::Duration};
 
 use craft_photo::{
     behavior::IconId,
@@ -19,6 +19,7 @@ use super::{
     review::{Step, active_target},
 };
 
+pub(super) const PROMPT: &str = "photo-ai-bar-prompt";
 /// From this canvas width the AI row and PhotoCraft's own controls fit side by side.
 const WIDE: f32 = 860.0;
 
@@ -137,21 +138,31 @@ impl Editor {
         } else {
             (canvas - 260.0).clamp(130.0, 320.0)
         };
+        let mut settings = self.settings.take().unwrap_or_else(Preferences::load);
+        let id = egui::Id::unique(PROMPT);
         let field = cell(ui, width, |ui| {
-            ui.add_enabled(
-                editing,
-                egui::TextEdit::singleline(&mut self.prompt)
-                    .hint_text(if mode == Mode::Fill {
-                        "Mô tả vùng cần điền (tùy chọn)"
-                    } else {
-                        "Mô tả chỉnh sửa, @ để chọn nhân vật"
-                    })
-                    .char_limit(super::PROMPT_LIMIT)
-                    .margin(egui::Margin::symmetric(8, 5))
-                    .desired_width(width),
-            )
+            let edit = egui::TextEdit::singleline(&mut self.prompt)
+                .hint_text(if mode == Mode::Fill {
+                    "Mô tả vùng cần điền (tùy chọn)"
+                } else {
+                    "Mô tả chỉnh sửa, @ để chọn nhân vật"
+                })
+                .char_limit(super::PROMPT_LIMIT)
+                .margin(egui::Margin::symmetric(8, 5))
+                .desired_width(width);
+            let references = &mut self.references;
+            let folder = settings.profile_folder.as_deref();
+            ui.add_enabled_ui(editing, |ui| {
+                references.field(ui, id, edit, egui::RectAlign::TOP_START, folder)
+            })
+            .inner
         });
-        let picking = super::references::mention_open(&self.prompt);
+        let picked = field.as_ref().is_some_and(|(_, pick)| pick.is_some());
+        let field = field.map(|(field, pick)| {
+            self.take_mention(ui.ctx(), id, pick, &mut settings);
+            field
+        });
+        self.settings = Some(settings);
         let ready = editing
             && self.jobs.len() < MAX_JOBS
             && (mode == Mode::Fill || !self.prompt.trim().is_empty());
@@ -165,7 +176,7 @@ impl Editor {
         .show(ui)
         .clicked();
         let entered = ready
-            && !picking
+            && !picked
             && field.as_ref().is_some_and(|field| field.lost_focus())
             && ui.input(|input| input.key_pressed(egui::Key::Enter));
         self.panel_button(photo, ui);
@@ -185,27 +196,6 @@ impl Editor {
                 ui.add(egui::Label::new(text).truncate())
                     .on_hover_text(&self.status);
             });
-        }
-        let Some(field) = field else {
-            return;
-        };
-        if picking && field.has_focus() || self.bar_mention && picking {
-            self.bar_mention = true;
-            let mut settings = self.settings.take().unwrap_or_else(Preferences::load);
-            egui::Popup::from_response(&field)
-                .id(egui::Id::unique("photo-ai-bar-mentions"))
-                .open(true)
-                .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
-                .align(egui::RectAlign::TOP_START)
-                .gap(8.0)
-                .width(240.0)
-                .show(|ui| self.mentions(ui, field.id, &mut settings));
-            self.settings = Some(settings);
-            if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-                self.bar_mention = false;
-            }
-        } else {
-            self.bar_mention = false;
         }
         if clicked || entered {
             self.mode = mode;
@@ -292,6 +282,13 @@ impl Editor {
 }
 
 impl super::Job {
+    /// How long the job has been running.
+    pub(super) fn elapsed(&self) -> Duration {
+        self.work
+            .as_ref()
+            .map_or(Duration::ZERO, |work| work.started.elapsed())
+    }
+
     pub(super) fn cancelling(&self) -> bool {
         self.work
             .as_ref()
@@ -302,7 +299,16 @@ impl super::Job {
         if self.cancelling() {
             "Đang hủy…".into()
         } else if self.work.is_some() {
-            format!("Đang tạo · xong {}/{}", self.made, self.request.units())
+            let units = self.request.units();
+            let at = (self.made + 1).min(units);
+            let time = super::clock(self.elapsed());
+            if self.request.plan.is_some() {
+                format!("Ô {at}/{units} · {time}")
+            } else if units > 1 {
+                format!("Hình {at}/{units} · {time}")
+            } else {
+                format!("Đang tạo · {time}")
+            }
         } else {
             "Đang chờ".into()
         }

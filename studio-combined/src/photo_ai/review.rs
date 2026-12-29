@@ -1,5 +1,7 @@
 //! The finished result under review: its variants on the canvas, and Keep / Run again / Discard.
 
+use std::time::Duration;
+
 use eframe::egui;
 use image::imageops;
 use photocraft_engine::{
@@ -28,13 +30,16 @@ pub(super) fn preview(bytes: &[u8]) -> Option<egui::ColorImage> {
 pub(super) struct Thumb {
     image: Option<egui::ColorImage>,
     texture: Option<egui::TextureHandle>,
+    /// How long the image took to make.
+    pub took: Duration,
 }
 
 impl Thumb {
-    pub fn new(image: Option<egui::ColorImage>) -> Self {
+    pub fn new(image: Option<egui::ColorImage>, took: Duration) -> Self {
         Self {
             image,
             texture: None,
+            took,
         }
     }
 
@@ -206,6 +211,7 @@ impl Editor {
             request,
             work: None,
             made: 0,
+            times: Vec::new(),
             retry,
         });
         self.say("Đã thêm tác vụ.");

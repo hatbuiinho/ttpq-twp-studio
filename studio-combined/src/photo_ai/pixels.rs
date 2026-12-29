@@ -124,7 +124,11 @@ pub(super) fn generate_edit(
         };
         make_layer(crop, patch, guide, &format!("AI · {name}"))
     })();
-    Ok(Output { bytes, layer })
+    Ok(Output {
+        bytes,
+        layer,
+        took: Default::default(),
+    })
 }
 
 pub(super) fn composite(doc: &Document, rect: Rect) -> Result<RgbaImage> {
@@ -189,7 +193,11 @@ pub(super) fn generate_new(
             LayerContent::Raster(pixels),
         ))
     })();
-    Ok(Output { bytes, layer })
+    Ok(Output {
+        bytes,
+        layer,
+        took: Default::default(),
+    })
 }
 
 pub(super) fn rewrite_prompt(
