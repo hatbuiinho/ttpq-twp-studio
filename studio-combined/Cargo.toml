@@ -10,6 +10,8 @@ photocraft-ui-egui = { path = "../photocraft-upstream/crates/ui-egui" }
 photocraft-io = { path = "../photocraft-upstream/crates/io" }
 photocraft-format = { path = "../photocraft-upstream/crates/format" }
 photocraft-raster = { path = "../photocraft-upstream/crates/raster" }
+photocraft-color = { path = "../photocraft-upstream/crates/color" }
+photocraft-geom = { path = "../photocraft-upstream/crates/geom" }
 craft-photo = { package = "craft", git = "https://github.com/storytold/craft-libs", rev = "1e872cb47ad5b32bf2d2e3c5aa30e2b9eec913f3", default-features = false, features = ["dialogs"] }
 craft-flow = { git = "https://github.com/storytold/craft-libs", rev = "1e872cb47ad5b32bf2d2e3c5aa30e2b9eec913f3" }
 craft-markdown = { git = "https://github.com/storytold/craft-libs", rev = "1e872cb47ad5b32bf2d2e3c5aa30e2b9eec913f3" }
@@ -60,6 +62,18 @@ dunce = "1"
 
 [profile.dev]
 debug = 0
+
+# Unoptimized, a tool switch takes a frame of 140 to 330 ms, and PhotoCraft reads a letter that stays down for 200 ms
+# as a held, temporary tool: the tool snaps back. Studio's own crate stays quick to rebuild.
+[profile.dev.package."*"]
+opt-level = 2
+
+# Patched here, so rebuilt more often.
+[profile.dev.package.photocraft-ui-egui]
+opt-level = 1
+
+[profile.dev.package.designcraft-ui-egui]
+opt-level = 1
 
 [profile.release]
 opt-level = 2

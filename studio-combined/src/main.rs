@@ -24,6 +24,7 @@ mod skill_catalog;
 mod skill_guidance;
 mod studio_style;
 mod editor_services;
+mod photo_ai;
 mod photo_workspace;
 mod placed_image;
 mod home;
@@ -95,6 +96,7 @@ struct Studio {
     screenshot_tx: mpsc::Sender<(String, std::sync::Arc<egui::ColorImage>)>,
     screenshot_rx: mpsc::Receiver<(String, std::sync::Arc<egui::ColorImage>)>,
     image_actions: mpsc::Receiver<(placed_image::Selected, placed_image::Action)>,
+    photo_ai: std::rc::Rc<std::cell::RefCell<photo_ai::Editor>>,
 }
 
 fn command(editor: &mut DesignApp, ctx: &egui::Context, name: &str, params: Value) -> Result<Value, String> {
@@ -141,26 +143,32 @@ impl eframe::App for Studio {
                 }
                 return;
             }
+            let layout_dirty = self.editor.session.documents().iter().any(|document| document.is_dirty())
+                || self.editor.session.book.as_ref().is_some_and(|book| book.modified);
+            let photo_dirty = self.photo.session.documents().iter().any(|document| document.is_dirty());
             let pending = match self.workspace {
-                Workspace::Layout if self.photo.session.documents().iter().any(|document| document.is_dirty()) => Some(Workspace::Photo),
-                Workspace::Photo if self.editor.session.documents().iter().any(|document| document.is_dirty()) => Some(Workspace::Layout),
+                Workspace::Layout if photo_dirty => Some(Workspace::Photo),
+                Workspace::Photo if layout_dirty => Some(Workspace::Layout),
                 _ => None,
             };
             if let Some(workspace) = pending {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 photo_workspace::configure_context(workspace, ctx, &self.editor);
                 self.workspace = workspace;
-                self.set_home(false);
-                self.pdf = None;
+                self.navigate(Some(workspace), ctx);
                 self.workspace_error = Some("Lưu hoặc đóng các tài liệu đang sửa trước khi thoát Studio.".into());
                 ctx.request_repaint();
                 return;
+            }
+            if layout_dirty || photo_dirty {
+                self.navigate(Some(self.workspace), ctx);
             }
         }
         match self.workspace {
             Workspace::Layout => self.editor.logic(ctx),
             Workspace::Photo => self.photo.logic(ctx, frame),
         }
+        self.photo_ai.borrow_mut().tick(&mut self.photo, ctx);
         self.track_open_file();
         if let Some((path, _)) = &self.pending_chat
             && self.editor.session.active().and_then(|doc| doc.path.as_deref())
@@ -236,6 +244,7 @@ impl eframe::App for Studio {
                 use mac_menu::WorkspaceAction;
                 match action {
                     WorkspaceAction::CheckUpdate => self.check_update(&ctx),
+                    WorkspaceAction::Quit => ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close),
                     WorkspaceAction::Home => self.navigate(None, &ctx),
                     WorkspaceAction::Editor(workspace) => {
                         next_workspace = workspace;
@@ -257,7 +266,8 @@ impl eframe::App for Studio {
             if std::mem::take(&mut self.menu_smoke) {
                 mac_menu::verify_layout_menu().expect("Studio's native DesignCraft menu");
                 mac_menu::verify_workspace_selection(2).expect("Studio workspace menu");
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                mac_menu::verify_studio_quit().expect("Studio's native Quit shortcut");
+                mac_menu::press_studio_quit().expect("Cmd+Q in Studio's DesignCraft workspace");
             }
         }
         let destinations = self.projects.destinations();
@@ -306,6 +316,7 @@ impl eframe::App for Studio {
             match stage {
                 0 => {
                     mac_menu::verify_layout_menu().unwrap();
+                    mac_menu::verify_studio_quit().unwrap();
                     mac_menu::choose_editor_command("DesignCraft", "About DesignCraft").unwrap();
                     self.combined_smoke = Some(1);
                 }
@@ -317,6 +328,7 @@ impl eframe::App for Studio {
                 }
                 2 if self.workspace == Workspace::Photo && next_workspace == self.workspace => {
                     mac_menu::verify_photo_menu().unwrap();
+                    mac_menu::verify_studio_quit().unwrap();
                     if self.photo.session.active().unwrap().doc.selection.is_some() {
                         self.photo.run("select.deselect", json!({})).unwrap();
                     }
@@ -349,6 +361,7 @@ impl eframe::App for Studio {
                     self.combined_smoke = Some(9);
                 }
                 9 if self.show_home && mac_menu::verify_workspace_selection(1).is_ok() => {
+                    mac_menu::verify_studio_quit().unwrap();
                     mac_menu::choose_home_settings().unwrap();
                     self.combined_smoke = Some(10);
                 }
@@ -356,7 +369,7 @@ impl eframe::App for Studio {
                     assert!(self.chat.settings_are_open(), "AppKit Studio Settings did not reach the chat settings window");
                     println!("PASS: Native menu actions reached both editors across workspace switches, Cmd+D reached PhotoCraft, and the Home menu opened Studio Settings.");
                     self.combined_smoke = None;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    mac_menu::press_studio_quit().unwrap();
                 }
                 _ => {}
             }
@@ -781,7 +794,6 @@ impl Studio {
         match command {
             home::MenuAction::Settings => self.chat.open_settings(),
             home::MenuAction::Open(kind) => self.handle_home_action(home::Action::Pick(kind), ctx),
-            home::MenuAction::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
         }
     }
 
@@ -1021,7 +1033,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "TTPQ Studio",
         options,
         Box::new(move |ctx| {
-            let mut photo = photo_workspace::new_photo(ctx);
+            let photo_ai = std::rc::Rc::new(std::cell::RefCell::new(photo_ai::Editor::default()));
+            let mut photo = photo_workspace::new_photo(ctx, photo_ai.clone());
             #[cfg(all(debug_assertions, target_os = "macos"))]
             if let Some(path) = &combined_smoke {
                 photo.background_jobs = false;
@@ -1136,6 +1149,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 screenshot_tx,
                 screenshot_rx,
                 image_actions,
+                photo_ai,
             };
             studio.open_external_files(external_files, &ctx.egui_ctx);
             Ok(Box::new(studio))

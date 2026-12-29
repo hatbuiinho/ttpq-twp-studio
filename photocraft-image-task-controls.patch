@@ -1,0 +1,461 @@
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index 6ebbc91b38..f80adffb1e 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -112,6 +112,7 @@ impl PhotocraftApp {
+             #[cfg(not(target_arch = "wasm32"))]
+             control: None,
+             agent: Default::default(),
++            drawing_image_task_panel: false,
+             #[cfg(not(target_arch = "wasm32"))]
+             full_screen_wait_reply: None,
+             live_adjust: None,
+diff --git a/crates/ui-egui/src/canvas/document_display.rs b/crates/ui-egui/src/canvas/document_display.rs
+index 7707e352cd..f93b9cae17 100644
+--- a/crates/ui-egui/src/canvas/document_display.rs
++++ b/crates/ui-egui/src/canvas/document_display.rs
+@@ -1092,6 +1092,13 @@ fn canvas_controls(
+     // One contextual task bar per window: the active document's tile carries it, not the tile drawn last, and of two
+     // views of that document only the front one's (#16893).
+     if app.session.active_index() == Some(host.idx) && super::document_windows::front_key(app, host.idx).is_some_and(|front| front.view == host.view) {
++        if primary && app.ui.panels.context_task_bar && !crate::view_cmds::chrome_hiding_in(app, ui)
++            && !app.dialog_open() && app.ui.transform.is_none() && app.ui.tool != crate::state::Tool::Crop
++            && let Some(mut overlay) = app.services.image_task_overlay.take()
++        {
++            overlay(app, &ui.painter().with_clip_rect(rect), &space.view);
++            app.services.image_task_overlay = Some(overlay);
++        }
+         contextual_task_bar(app, ui, bar_area, primary);
+     }
+     crate::vector_ui::shapes::show_preview(app, ui, rect, &space.view);
+diff --git a/crates/ui-egui/src/image_task_panel.rs b/crates/ui-egui/src/image_task_panel.rs
+new file mode 100644
+index 0000000000..ff700955e5
+--- /dev/null
++++ b/crates/ui-egui/src/image_task_panel.rs
+@@ -0,0 +1,47 @@
++//! A dock panel whose contents an embedding host supplies (`Services::image_task_panel`). Without a host the panel is
++//! not offered: it has no Window menu row and never opens.
++
++use craft::ui::docking::DockHeights;
++
++use crate::PhotocraftApp;
++
++pub(crate) const PANEL: &str = "aiStudio";
++
++/// The Window menu command that shows or hides the panel.
++pub const COMMAND: &str = "window.panel.aiStudio";
++
++/// The heights its group asks for while the panel is the tab in front. Behind another tab it asks for nothing, so the
++/// group goes back to the height of the panels it shares.
++pub(crate) const HEIGHTS: DockHeights = DockHeights::new(520.0).compact(320.0).fill(320.0);
++
++pub(crate) const NOT_OFFERED: &str = "the AI Studio panel needs a host that supplies it";
++
++/// The host's side of the panel.
++pub struct ImageTaskPanel {
++    /// Draws the panel body.
++    pub body: Box<dyn FnMut(&mut PhotocraftApp, &mut egui::Ui)>,
++    /// Changes whenever the body would show something other than the document, whose changes PhotoCraft tracks.
++    pub version: Box<dyn Fn(&egui::Context) -> u64>,
++}
++
++pub(crate) fn offered(app: &PhotocraftApp) -> bool {
++    app.services.image_task_panel.is_some() || app.drawing_image_task_panel
++}
++
++/// Whether the panel is in front in the dock, in its own window or in a flyout.
++pub fn shown(app: &PhotocraftApp) -> bool {
++    crate::panel_docking::is_front(app, PANEL)
++}
++
++pub(crate) fn version(app: &PhotocraftApp) -> u64 {
++    app.services.image_task_panel.as_ref().map_or(0, |panel| (panel.version)(app.ctx()))
++}
++
++pub(crate) fn body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
++    // The host's body gets the whole app, so its own service is out of it while it runs.
++    let Some(mut panel) = app.services.image_task_panel.take() else { return };
++    app.drawing_image_task_panel = true;
++    (panel.body)(app, ui);
++    app.drawing_image_task_panel = false;
++    app.services.image_task_panel = Some(panel);
++}
+diff --git a/crates/ui-egui/src/input/shortcut_dispatch.rs b/crates/ui-egui/src/input/shortcut_dispatch.rs
+index a5ad0e7e40..8eebb00a2c 100644
+--- a/crates/ui-egui/src/input/shortcut_dispatch.rs
++++ b/crates/ui-egui/src/input/shortcut_dispatch.rs
+@@ -966,6 +966,24 @@ pub(crate) fn record_chrome_toggles(ctx: &egui::Context, toggles: &[(egui::Viewp
+     }
+ }
+ 
++/// Drops the commands whose keys belong to an embedding host's text field. The runtime gives an egui text field drawn
++/// outside its components the keys of a button, so a typed letter also fires its tool and Backspace clears the pixels.
++/// The field keeps every key without Cmd or Ctrl, and the editing and selection chords with one; the rest (Save, Zoom)
++/// still run. Releases stay: they end what a press before the focus started.
++pub(crate) fn leave_to_host_field(ctx: &egui::Context, fired: &mut Vec<Fired>) {
++    let keyed = |f: &Fired| f.source == FireSource::Key && f.phase != FirePhase::Release;
++    if !fired.iter().any(keyed) || !ctx.text_edit_focused() {
++        return;
++    }
++    if !craft::ui::runtime::focus::focused_rec(ctx).is_some_and(|rec| rec.stop.automatic()) {
++        return;
++    }
++    fired.retain(|f| {
++        let id = bridge_of(&f.command).map_or(f.command.id.as_str(), |(id, _)| id);
++        !keyed(f) || ((f.mods.cmd || f.mods.ctrl) && !id.starts_with("edit.") && !id.starts_with("select."))
++    });
++}
++
+ /// Runs the commands the runtime's keys and surfaces fired, in the order they fired. The caller passes the
+ /// commands of its own pass only (`shortcuts::handle` takes them from the framework state), so a second pass in
+ /// one frame applies no command twice.
+diff --git a/crates/ui-egui/src/input/shortcuts.rs b/crates/ui-egui/src/input/shortcuts.rs
+index 9c51084a50..a639305ad3 100644
+--- a/crates/ui-egui/src/input/shortcuts.rs
++++ b/crates/ui-egui/src/input/shortcuts.rs
+@@ -384,7 +384,8 @@ pub fn clipboard_keys(ctx: &egui::Context, typing: bool, raw: &mut egui::RawInpu
+ /// so a second pass in one frame runs only what its own input fired. The main window runs no shortcuts while the
+ /// screen color picker is open.
+ pub fn handle(app: &mut PhotocraftApp, ctx: &egui::Context) {
+-    let fired = std::mem::take(&mut app.framework.fired);
++    let mut fired = std::mem::take(&mut app.framework.fired);
++    crate::shortcut_dispatch::leave_to_host_field(ctx, &mut fired);
+     let declined = std::mem::take(&mut app.framework.declined);
+     if crate::screen_picker::busy(app) {
+         return;
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index e3914b5cb9..b35fa5187c 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -25,6 +25,7 @@ macro_rules! tl {
+     };
+ }
+ mod agent_panel;
++pub mod image_task_panel;
+ pub(crate) mod automation_preview;
+ mod brush_mode_menu;
+ pub mod canvas;
+@@ -471,6 +472,8 @@ pub struct PhotocraftApp {
+     control: Option<craft::automation::ControlChannel>,
+     /// Window › Agent's conversation and agent thread (`agent_panel`).
+     agent: agent_panel::Agent,
++    /// Set while the host draws its image task panel, when the service is taken out of `services`.
++    drawing_image_task_panel: bool,
+     /// A waited automation request for View Full Screen, taken by its notice when that command opens it.
+     #[cfg(not(target_arch = "wasm32"))]
+     pub(crate) full_screen_wait_reply: Option<std::sync::mpsc::Sender<ControlResponse>>,
+diff --git a/crates/ui-egui/src/menu_catalog.rs b/crates/ui-egui/src/menu_catalog.rs
+index 1ae7ed0b0b..57b5347701 100644
+--- a/crates/ui-egui/src/menu_catalog.rs
++++ b/crates/ui-egui/src/menu_catalog.rs
+@@ -846,6 +846,7 @@ pub static CATALOG: &[(&[&str], &str, Option<&str>, &str)] = &[
+     (&["Window"], "Actions", Some("Alt+F9"), "window.panel.actions"),
+     (&["Window"], "Adjustments", None, "window.panel.adjustments"),
+     (&["Window"], "Agent", None, "window.panel.agent"),
++    (&["Window"], "AI Studio", None, "window.panel.aiStudio"),
+     (&["Window"], "Brush Settings", Some("F5"), "window.panel.brushSettings"),
+     (&["Window"], "Brushes", None, "window.panel.brushes"),
+     (&["Window"], "Channels", None, "window.panel.channels"),
+diff --git a/crates/ui-egui/src/menus/facts.rs b/crates/ui-egui/src/menus/facts.rs
+index 65302759ec..e054990256 100644
+--- a/crates/ui-egui/src/menus/facts.rs
++++ b/crates/ui-egui/src/menus/facts.rs
+@@ -145,6 +145,8 @@ struct UiRuleFacts<'a> {
+     updates_available: bool,
+     /// Window › Agent shows with the suite's AI-MCP flag.
+     agent_offered: bool,
++    /// Window › AI Studio shows with a host that supplies it.
++    image_tasks_offered: bool,
+     /// The locked workspace greys the panel commands that move, float or close panels.
+     workspaces_locked: bool,
+     /// Window › Arrange: the docked and floating document windows, and the views they show (a second window of a
+@@ -312,6 +314,7 @@ impl<'a> RuleFacts<'a> {
+                 type_edit_paste: ui.text_edit.is_some() && super::state::type_edit_paste_enabled(app),
+                 updates_available: app.updates_rt.available(),
+                 agent_offered: crate::agent_panel::offered(app),
++                image_tasks_offered: crate::image_task_panel::offered(app),
+                 workspaces_locked: app.workspaces.set.locked,
+                 document_windows: (ui.document_windows.docked.len(), ui.document_windows.floating.len(), crate::canvas::tabs::view_count(app)),
+                 batch_action: crate::actions::selected_action(app).is_some(),
+diff --git a/crates/ui-egui/src/menus/items.rs b/crates/ui-egui/src/menus/items.rs
+index 4a5c8c7450..0fa6404d85 100644
+--- a/crates/ui-egui/src/menus/items.rs
++++ b/crates/ui-egui/src/menus/items.rs
+@@ -416,6 +416,9 @@ pub fn base_rows(app: &PhotocraftApp) -> Vec<Row> {
+     if !crate::agent_panel::offered(app) {
+         rows.retain(|i| i.command.id != crate::agent_panel::COMMAND);
+     }
++    if !crate::image_task_panel::offered(app) {
++        rows.retain(|i| i.command.id != crate::image_task_panel::COMMAND);
++    }
+     if crate::shortcut_dispatch::clip_key_releases(app)
+         && let Some(item) = find(&mut rows, "layer.createClippingMask")
+     {
+@@ -696,6 +699,7 @@ pub(crate) fn holdings(app: &PhotocraftApp) -> u64 {
+     crate::shortcut_dispatch::clip_key_releases(app).hash(&mut hasher);
+     // Window › Agent.
+     crate::agent_panel::offered(app).hash(&mut hasher);
++    crate::image_task_panel::offered(app).hash(&mut hasher);
+     hasher.finish()
+ }
+ 
+diff --git a/crates/ui-egui/src/menus/state.rs b/crates/ui-egui/src/menus/state.rs
+index 7cabeb17f5..b319a0b00a 100644
+--- a/crates/ui-egui/src/menus/state.rs
++++ b/crates/ui-egui/src/menus/state.rs
+@@ -326,6 +326,7 @@ pub(crate) fn is_enabled_after_transform(app: &PhotocraftApp, id: &str) -> bool
+         "file.open" | "file.exit" | "file.clearRecent" | "file.removeRecent" | "help.about" | "help.systemInfo" | "edit.search" | "updates.status" => true,
+         "help.checkForUpdates" => app.updates_rt.available(),
+         crate::agent_panel::COMMAND => crate::agent_panel::offered(app),
++        crate::image_task_panel::COMMAND => crate::image_task_panel::offered(app),
+         i if i.starts_with("file.openRecent.") => true,
+         i if i.starts_with(DOCUMENT_ITEM) => true,
+         i if i.starts_with(super::SHOW_ALL_ITEM) => true,
+diff --git a/crates/ui-egui/src/panels/panel_docking.rs b/crates/ui-egui/src/panels/panel_docking.rs
+index 4336b3e3f1..ed851d7de5 100644
+--- a/crates/ui-egui/src/panels/panel_docking.rs
++++ b/crates/ui-egui/src/panels/panel_docking.rs
+@@ -161,6 +161,10 @@ fn apply_during(app: &mut PhotocraftApp, mut actions: Vec<Action<String>>, dragg
+     if next.layout().place(&agent).is_some() && app.ui.docking.layout().place(&agent).is_none() && !crate::agent_panel::offered(app) {
+         return Err(crate::agent_panel::NOT_OFFERED.to_owned());
+     }
++    let tasks = crate::image_task_panel::PANEL.to_owned();
++    if next.layout().place(&tasks).is_some() && app.ui.docking.layout().place(&tasks).is_none() && !crate::image_task_panel::offered(app) {
++        return Err(crate::image_task_panel::NOT_OFFERED.to_owned());
++    }
+     // The dock may still be drawing the previous layout while it collects the open action.
+     if let Some(panel) = reveal.filter(|panel| next.layout().opens_in_flyout(panel)) {
+         app.ui.flyout = Some(panel);
+@@ -273,6 +277,8 @@ pub(crate) struct DockSpecs {
+     toolbar_wrapped: Option<DockGrid>,
+     /// A standalone Tool Presets window can be narrower than a docked or shared group.
+     tool_presets_floating_alone: bool,
++    /// The host's image task panel is the tab in front, which its group makes room for.
++    image_tasks_front: bool,
+     /// Whether egui's fonts have initialized for text measurement.
+     fonts_ready: bool,
+     /// Density preference discriminant (`UiDensity`), so compact/comfortable switches refresh panel minimums.
+@@ -295,6 +301,7 @@ impl DockSpecs {
+             toolbar_cells: super::toolbar::cells(app),
+             toolbar_wrapped: toolbar_wrapped(app),
+             tool_presets_floating_alone: tool_presets_floating_alone(app),
++            image_tasks_front: is_front(app, crate::image_task_panel::PANEL),
+             fonts_ready,
+             density,
+             font_scale_bits,
+@@ -508,6 +515,7 @@ fn dock_specs(app: &mut PhotocraftApp) -> Arc<Tracked<DockSpecs>> {
+         || held.toolbar_cells != toolbar_cells
+         || held.toolbar_wrapped != toolbar_wrapped
+         || held.tool_presets_floating_alone != tool_presets_floating_alone(app)
++        || held.image_tasks_front != is_front(app, crate::image_task_panel::PANEL)
+         || held.fonts_ready != fonts_ready
+         || held.density != density
+         || held.font_scale_bits != font_scale_bits
+@@ -535,7 +543,8 @@ fn spec(specs: &DockSpecs, panel: &str) -> PanelSpec {
+         entry.min[0]
+     };
+     let mut spec = PanelSpec::new(label).icon(IconSpec::svg(IconId::new(entry.icon))).limits(SizeLimits::at_least(egui::vec2(least_width, entry.min[1])));
+-    if let Some(heights) = entry.heights {
++    let heights = if panel == crate::image_task_panel::PANEL { specs.image_tasks_front.then_some(crate::image_task_panel::HEIGHTS) } else { entry.heights };
++    if let Some(heights) = heights {
+         spec = spec.heights(heights);
+     }
+     if let Some([width, height]) = entry.float_size {
+@@ -1356,12 +1365,17 @@ pub(crate) fn load(app: &mut PhotocraftApp, saved: &Value) {
+ /// once; a launch checks on the first frame ([`crate::agent_panel::tick`]), once the desktop app has installed the
+ /// launcher's switch that [`crate::agent_panel::offered`] reads.
+ pub(crate) fn close_unoffered_agent(app: &mut PhotocraftApp) {
+-    let agent = crate::agent_panel::PANEL.to_owned();
+-    if !app.ui.docking.layout().contains(&agent) || crate::agent_panel::offered(app) {
+-        return;
+-    }
+-    if let Err(error) = Arc::make_mut(&mut app.ui.docking).apply(Action::close(agent), false, |panel: &String| permissions(panel)) {
+-        app.ui.status = error.to_string();
++    // The host's image task panel closes the same way without its host.
++    for (panel, offered) in
++        [(crate::agent_panel::PANEL, crate::agent_panel::offered(app)), (crate::image_task_panel::PANEL, crate::image_task_panel::offered(app))]
++    {
++        let panel = panel.to_owned();
++        if offered || !app.ui.docking.layout().contains(&panel) {
++            continue;
++        }
++        if let Err(error) = Arc::make_mut(&mut app.ui.docking).apply(Action::close(panel), false, |panel: &String| permissions(panel)) {
++            app.ui.status = error.to_string();
++        }
+     }
+ }
+ 
+diff --git a/crates/ui-egui/src/panels/region_versions.rs b/crates/ui-egui/src/panels/region_versions.rs
+index d8271e015f..d1ab68c239 100644
+--- a/crates/ui-egui/src/panels/region_versions.rs
++++ b/crates/ui-egui/src/panels/region_versions.rs
+@@ -279,6 +279,8 @@ pub(crate) fn panel(app: &PhotocraftApp, id: &str) -> u64 {
+         "modifierKeys" => settings(app, app.ui.shell.latched),
+         // The agent's answers stream in without a command.
+         crate::agent_panel::PANEL => settings(app, crate::agent_panel::version(app, app.ctx())),
++        // The host keeps its own state, which moves without a command.
++        crate::image_task_panel::PANEL => version(app, crate::image_task_panel::version(app)),
+         // A job on the active document greys the commands it would conflict with, and Quick Actions lists only the
+         // enabled ones; the job starts and ends without a command.
+         "properties" => version(
+diff --git a/crates/ui-egui/src/panels/registry.rs b/crates/ui-egui/src/panels/registry.rs
+index 03ad391edf..d8a4dfae8c 100644
+--- a/crates/ui-egui/src/panels/registry.rs
++++ b/crates/ui-egui/src/panels/registry.rs
+@@ -276,6 +276,8 @@ pub(crate) static PANELS: &[PanelEntry] = &[
+     // Window › Agent docks at the foot of the expanded column (`full_layout`); it lays out and scrolls its own
+     // conversation.
+     panel(crate::agent_panel::PANEL, || tl!("Agent").to_string(), "robot", 160.0, crate::agent_panel::body),
++    // The embedding host's panel: a tab of the Color group (`full_layout`), taller while it is in front.
++    panel(crate::image_task_panel::PANEL, || "AI Studio".to_owned(), "sparkles", LEAST, crate::image_task_panel::body),
+     floating("measurementLog", || tl!("Measurement Log").to_string(), "ruler", [620.0, 320.0], crate::tools::analysis::log_panel::body),
+ ];
+ 
+@@ -420,11 +422,20 @@ const EXPANDED_GROUPS: [&str; 4] = ["color", "properties", "character", "layers"
+ /// The width of the Start dock's split: the toolbar's dock takes its column's own width.
+ const TOOLBAR_DOCK_WIDTH: f32 = 60.0;
+ 
++/// The panels that share a built-in group without being shown with it.
++const JOINED: [&str; 2] = [NOTES, crate::image_task_panel::PANEL];
++
+ /// A built-in workspace group. Notes shares the Layer Comps group without joining the legacy visibility settings.
+ fn workspace_group(key: &str) -> Group<String> {
+     let panels: &[&str] = LEGACY_GROUPS.iter().find(|(group, _)| *group == key).map_or(&[], |(_, panels)| *panels);
+     let notes = (key == "history").then_some(NOTES);
+-    Group::new(panels.iter().copied().chain(notes).map(str::to_owned).collect(), 0)
++    let mut panels: Vec<String> = panels.iter().copied().chain(notes).map(str::to_owned).collect();
++    // The host's image task panel joins the Color group the same way, second so its tab stays out of the strip's
++    // overflow menu; no built-in workspace shows it.
++    if key == "color" {
++        panels.insert(1, crate::image_task_panel::PANEL.to_owned());
++    }
++    Group::new(panels, 0)
+ }
+ 
+ /// Every panel laid out: the toolbar's column in a dock at the start edge, the canvas with the Timeline below it, an
+@@ -480,13 +491,13 @@ fn preset_panels(name: &str) -> Vec<&'static str> {
+ /// closed, so each of them reopens at its place.
+ pub(crate) fn preset(name: &str) -> Workspace<String> {
+     let shown = preset_panels(name);
+-    let closes = PANELS.iter().map(|panel| panel.id).filter(|id| *id != NOTES && !shown.contains(id)).map(|id| Action::close(id.to_owned()));
++    let closes = PANELS.iter().map(|panel| panel.id).filter(|id| !JOINED.contains(id) && !shown.contains(id)).map(|id| Action::close(id.to_owned()));
+     let mut workspace = Workspace::new(full_layout());
+-    // Close Notes separately so restoring a preset's History group leaves Notes closed until requested.
+-    let notes = workspace.apply(Action::close(NOTES.to_owned()), false, |panel: &String| permissions(panel));
++    // Close these separately so restoring a preset's group leaves them closed until requested.
++    let joined = JOINED.iter().try_for_each(|id| workspace.apply(Action::close((*id).to_owned()), false, |panel: &String| permissions(panel)).map(drop));
+     // The built-in layout holds every registered panel once and each of them may close, so a refusal does not arise; the
+     // full layout with every panel shown is the fallback.
+-    if notes.and_then(|_| workspace.apply_all(closes, false, |panel: &String| permissions(panel))).is_err() {
++    if joined.and_then(|_| workspace.apply_all(closes, false, |panel: &String| permissions(panel))).is_err() {
+         workspace = Workspace::new(full_layout());
+     }
+     workspace
+diff --git a/crates/ui-egui/src/panels/toolbar_tool_cards.rs b/crates/ui-egui/src/panels/toolbar_tool_cards.rs
+index 992a2bd6fc..2b517e6cb8 100644
+--- a/crates/ui-egui/src/panels/toolbar_tool_cards.rs
++++ b/crates/ui-egui/src/panels/toolbar_tool_cards.rs
+@@ -44,13 +44,16 @@ impl ToolTips<Tool> for ToolCards {
+ 
+     fn show(&self, tool: &Tool, ui: &mut egui::Ui) {
+         let Some((name, about)) = card(*tool) else { return };
+-        Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
+-            Row::new().gap(Gap::Inline).align(RowAlign::Center).show(ui, |ui, _| {
+-                Text::new(name.to_owned()).role(TypeRole::BodyStrong).show(ui);
+-                // The key that selects the tool now, as the plain label shows it; a tool with no key shows none.
+-                Kbd::command(command_of(*tool)).keycap(true).show(ui);
+-            });
+-            Text::new(about.to_owned()).show(ui);
++        // The layer of a rich tip has no surface of its own.
++        egui::Frame::popup(ui.style()).show(ui, |ui| {
++            Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
++                Row::new().gap(Gap::Inline).align(RowAlign::Center).show(ui, |ui, _| {
++                    Text::new(name.to_owned()).role(TypeRole::BodyStrong).show(ui);
++                    // The key that selects the tool now, as the plain label shows it; a tool with no key shows none.
++                    Kbd::command(command_of(*tool)).keycap(true).show(ui);
++                });
++                Text::new(about.to_owned()).show(ui);
++            })
+         });
+     }
+ 
+diff --git a/crates/ui-egui/src/services.rs b/crates/ui-egui/src/services.rs
+index 4fe1642a91..b9d8564416 100644
+--- a/crates/ui-egui/src/services.rs
++++ b/crates/ui-egui/src/services.rs
+@@ -602,10 +602,20 @@ pub type AtExitFn = Box<dyn FnOnce()>;
+ /// presses into the frame's input events (Linux).
+ pub type TabletPollFn = Box<dyn FnMut(&egui::Context, &mut egui::RawInput)>;
+ 
++pub type ImageTaskOverlay = Box<dyn FnMut(&crate::PhotocraftApp, &egui::Painter, &craft::behavior::CanvasView)>;
++
++pub type ImageTaskControls = Box<dyn FnMut(&mut crate::PhotocraftApp, &mut egui::Ui, bool) -> bool>;
++
+ /// Platform services injected by the app binary (file dialogs, codecs), keeping this crate free of
+ /// I/O dependencies.
+ #[derive(Default)]
+ pub struct Services {
++    /// Optional host controls on the image and selection contextual bars. The flag reports a pixel selection.
++    pub image_task_controls: Option<ImageTaskControls>,
++    /// A non-interactive overlay associated with the host's contextual controls.
++    pub image_task_overlay: Option<ImageTaskOverlay>,
++    /// The host's dock panel for image tasks (Window › AI Studio); `None`: the panel is not offered.
++    pub image_task_panel: Option<crate::image_task_panel::ImageTaskPanel>,
+     /// Explicit interactive SVG smart-object editing; unavailable in browser and automation.
+     pub open_external_svg: Option<OpenExternalSvgFn>,
+     /// A capture source for the screen picker; `None` uses the platform capture (`ScreenPick::tick`).
+diff --git a/crates/ui-egui/src/tools/place_action_bar.rs b/crates/ui-egui/src/tools/place_action_bar.rs
+index d1b06f29cf..5cb000a92c 100644
+--- a/crates/ui-egui/src/tools/place_action_bar.rs
++++ b/crates/ui-egui/src/tools/place_action_bar.rs
+@@ -67,6 +67,10 @@ fn wanted(app: &PhotocraftApp, chrome_hiding: bool) -> bool {
+     }
+     let Some(st) = app.session.active() else { return false };
+ 
++    if app.services.image_task_controls.is_some() && st.active_layer.is_some() {
++        return true;
++    }
++
+     // With two or more layers or a group selected, there should be no bar.
+     if st.selected_layers().len() != 1 {
+         return false;
+@@ -138,7 +142,18 @@ pub fn draw(app: &mut PhotocraftApp, ui: &mut egui::Ui, area: egui::Rect) {
+     let mut place = app.ui.panels.task_bar;
+     let shown =
+         TaskBar::new(tl!("Contextual Task Bar"), &corners, Bind::bound(&mut place)).leading_more_action(tl!("More Properties")).show(ui, area, |ui, cx| {
+-            contents(app, ui, cx, &ctx);
++            let handled = if let Some(mut controls) = app.services.image_task_controls.take() {
++                let handled = controls(app, ui, false);
++                app.services.image_task_controls = Some(controls);
++                handled
++            } else {
++                false
++            };
++            if handled || app.session.active().is_some_and(|st| st.selected_layers().len() != 1 || !is_image_layer(st, active_id)) {
++                cx.more_menu(ui);
++            } else {
++                contents(app, ui, cx, &ctx);
++            }
+         });
+     app.ui.panels.task_bar = place;
+ 
+diff --git a/crates/ui-egui/src/tools/selection_task_bar.rs b/crates/ui-egui/src/tools/selection_task_bar.rs
+index eae44a6107..0e7c9ba48d 100644
+--- a/crates/ui-egui/src/tools/selection_task_bar.rs
++++ b/crates/ui-egui/src/tools/selection_task_bar.rs
+@@ -142,6 +142,14 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, area: egui::Rect) -> boo
+     let mut fill_picked = None;
+     let mut place = app.ui.panels.task_bar;
+     let shown = TaskBar::new(tl!("Contextual Task Bar"), &corners, Bind::bound(&mut place)).side(Side::Below, Align::Center).show(ui, area, |ui, cx| {
++        if let Some(mut controls) = app.services.image_task_controls.take() {
++            let handled = controls(app, ui, true);
++            app.services.image_task_controls = Some(controls);
++            if handled {
++                cx.more_menu(ui);
++                return None;
++            }
++        }
+         let mut picked = None;
+         let menu = IconButton::new(IconId::new("brush")).label(tl!("Modify selection")).popup(PopupKind::Menu).show(ui);
+         picked = Menu::new(tl!("Modify selection").to_string()).opened_by(&menu, Trigger::Click).pick(ui, &modify).picked.or(picked);

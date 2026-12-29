@@ -174,7 +174,6 @@ mod tests {
 pub enum MenuAction {
     Settings,
     Open(FileKind),
-    Quit,
 }
 
 pub enum Action {

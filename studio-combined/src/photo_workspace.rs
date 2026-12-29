@@ -1,4 +1,4 @@
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{cell::RefCell, path::Path, rc::Rc, sync::Arc, time::Duration};
 
 use craft_platform::clipboard::{Clipboard, ClipboardImage, SystemClipboard};
 use designcraft_ui_egui::{DesignApp, theme};
@@ -13,7 +13,7 @@ pub enum Workspace {
     Photo,
 }
 
-pub fn new_photo(cc: &CreationContext<'_>) -> Box<PhotocraftApp> {
+pub fn new_photo(cc: &CreationContext<'_>, ai: Rc<RefCell<crate::photo_ai::Editor>>) -> Box<PhotocraftApp> {
     let ctx = cc.egui_ctx.clone();
     // Install the shared native runtime before DesignCraft registers its editor hooks.
     use craft_photo::window::policy::{Backend, Decision, Desktop, Frame};
@@ -31,7 +31,16 @@ pub fn new_photo(cc: &CreationContext<'_>) -> Box<PhotocraftApp> {
     let bitmap_reader = crate::designcraft_clipboard::SystemClip::new();
     let text_reader = bitmap_reader.clone();
     let svg_reader = bitmap_reader.clone();
+    let overlay = ai.clone();
+    let (panel, version) = (ai.clone(), ai.clone());
     let services = Services {
+        image_task_overlay: Some(Box::new(move |photo, painter, view| overlay.borrow_mut().draw_tiles(photo, painter, view))),
+        image_task_panel: Some(photocraft_ui_egui::image_task_panel::ImageTaskPanel {
+            body: Box::new(move |photo, ui| panel.borrow_mut().panel(photo, ui)),
+            // The bar can ask while it holds the editor; the next pass reads the settled state.
+            version: Box::new(move |ctx| version.try_borrow().map_or_else(|_| ctx.cumulative_pass_nr(), |ai| ai.panel_version(ctx))),
+        }),
+        image_task_controls: Some(Box::new(move |photo, ui, selected| ai.borrow_mut().controls(photo, ui, selected))),
         files: Some(std::sync::Arc::new(files)),
         file_panels: Some(file_panels),
         import: Some(Box::new(|name, bytes, options| {
@@ -182,7 +191,9 @@ mod tests {
                 ..Default::default()
             };
             let view = photo.ui.views[0].clone();
-            ctx.run_ui(input, |ui| { canvas_view(photo, ui, CanvasHost::main(0), rect, view.clone(), true); })
+            let mut output = ctx.run_ui(input, |ui| { canvas_view(photo, ui, CanvasHost::main(0), rect, view.clone(), true); });
+            output.textures_delta.clear();
+            output
         };
 
         photo.ui.tool = Tool::RectMarquee;
@@ -236,7 +247,7 @@ mod tests {
         configure_context(Workspace::Layout, &ctx, &layout);
         let mut input = egui::RawInput::default();
         layout.raw_input_hook(&ctx, &mut input);
-        let _ = ctx.run_ui(input, |_| {});
+        ctx.run_ui(input, |_| {}).textures_delta.clear();
         configure_context(Workspace::Photo, &ctx, &layout);
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
         let mut time = 0.0;
@@ -245,9 +256,9 @@ mod tests {
             let mut input = egui::RawInput { screen_rect: Some(rect), time: Some(time), events, ..Default::default() };
             eframe::App::raw_input_hook(photo, &ctx, &mut input);
             let view = photo.ui.views[0].clone();
-            let _ = ctx.run_ui(input, |ui| {
+            ctx.run_ui(input, |ui| {
                 canvas_view(photo, ui, CanvasHost::main(0), rect, view.clone(), true);
-            });
+            }).textures_delta.clear();
         };
         draw(&mut photo, vec![]);
         draw(&mut photo, vec![]);

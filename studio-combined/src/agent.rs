@@ -71,7 +71,7 @@ impl Drop for Agent {
     }
 }
 
-fn app_server_command(cwd: &Path, memory: MemoryPreferences) -> io::Result<Command> {
+pub(crate) fn app_server_command(cwd: &Path, memory: MemoryPreferences) -> io::Result<Command> {
     let mut cmd = Command::new(codex_executable()?);
     let memories_enabled = memory.use_memories || memory.generate_memories;
     cmd.current_dir(cwd)

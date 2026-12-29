@@ -3,17 +3,19 @@
 use designcraft_ui_egui::DesignApp;
 use eframe::egui;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel};
-use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem};
-use objc2_foundation::{NSObject, NSString};
+use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
+use objc2_foundation::{NSObject, NSString, ns_string};
 
 use crate::designcraft_native_menu::NativeMenu;
 use crate::photo_workspace::Workspace;
 
 const WORKSPACE_MENU: &str = "Không gian làm việc";
 const CHECK_UPDATE_TAG: isize = 1000;
+const QUIT_TAG: isize = 1001;
 
 pub enum WorkspaceAction {
     CheckUpdate,
+    Quit,
     Home,
     Editor(Workspace),
     OpenInDesign,
@@ -42,6 +44,7 @@ define_class!(
                 4 => WorkspaceAction::OpenInDesign,
                 5 => WorkspaceAction::RevealFile,
                 CHECK_UPDATE_TAG => WorkspaceAction::CheckUpdate,
+                QUIT_TAG => WorkspaceAction::Quit,
                 _ => return,
             };
             self.ivars().pending.borrow_mut().push(command);
@@ -66,16 +69,45 @@ impl WorkspaceMenu {
             // SAFETY: Initialize the allocated NSObject subclass with its Rust fields in place.
             unsafe { msg_send![super(target), init] }
         });
-        if let Some(app_menu) = (bar.numberOfItems() > 0).then(|| bar.itemAtIndex(0)).flatten().and_then(|item| item.submenu())
-            && app_menu.itemWithTag(CHECK_UPDATE_TAG).is_none()
-        {
-            // SAFETY: The retained target implements the action and outlives the menu item.
-            unsafe {
-                let item = NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(thread),
-                    &NSString::from_str("Kiểm tra cập nhật…"), Some(sel!(chooseStudioWorkspaceCommand:)), &NSString::from_str(""));
-                item.setTag(CHECK_UPDATE_TAG);
-                item.setTarget(Some(&**target));
-                app_menu.insertItem_atIndex(&item, app_menu.numberOfItems().min(1));
+        if let Some(app_menu) = (bar.numberOfItems() > 0).then(|| bar.itemAtIndex(0)).flatten().and_then(|item| item.submenu()) {
+            let action = sel!(chooseStudioWorkspaceCommand:);
+            if app_menu.itemWithTag(CHECK_UPDATE_TAG).is_none() {
+                // SAFETY: The retained target implements the action and outlives the menu item.
+                unsafe {
+                    let item = NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(thread),
+                        &NSString::from_str("Kiểm tra cập nhật…"), Some(action), &NSString::from_str(""));
+                    item.setTag(CHECK_UPDATE_TAG);
+                    item.setTarget(Some(&**target));
+                    app_menu.insertItem_atIndex(&item, app_menu.numberOfItems().min(1));
+                }
+            }
+            // Home, DesignCraft and PhotoCraft all build Quit as the last application-menu item.
+            // Bind it again after a menu rebuild so AppKit always routes Quit to Studio.
+            if let Some(quit) = app_menu.itemWithTag(QUIT_TAG)
+                .or_else(|| app_menu.itemAtIndex(app_menu.numberOfItems() - 1))
+            {
+                let title = ns_string!("Thoát TTPQ Studio");
+                let key = ns_string!("q");
+                if quit.tag() != QUIT_TAG {
+                    quit.setTag(QUIT_TAG);
+                    // SAFETY: WorkspaceMenu retains the target, whose selector accepts an NSMenuItem.
+                    unsafe {
+                        quit.setAction(Some(action));
+                        quit.setTarget(Some(&**target));
+                    }
+                }
+                if &*quit.title() != title {
+                    quit.setTitle(title);
+                }
+                if &*quit.keyEquivalent() != key {
+                    quit.setKeyEquivalent(key);
+                }
+                if quit.keyEquivalentModifierMask() != NSEventModifierFlags::Command {
+                    quit.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
+                }
+                if !quit.isEnabled() {
+                    quit.setEnabled(true);
+                }
             }
         }
         let title = NSString::from_str(WORKSPACE_MENU);
@@ -348,7 +380,6 @@ define_class!(
                 2 => MenuAction::Open(FileKind::Layout),
                 3 => MenuAction::Open(FileKind::Photo),
                 4 => MenuAction::Open(FileKind::Pdf),
-                5 => MenuAction::Quit,
                 _ => return,
             };
             self.ivars().pending.borrow_mut().push(command);
@@ -396,7 +427,9 @@ impl HomeBar {
         let app = add_submenu("TTPQ Studio");
         add(&app, "Cài đặt…", ",", 1);
         app.addItem(&NSMenuItem::separatorItem(thread));
-        add(&app, "Thoát TTPQ Studio", "q", 5);
+        // WorkspaceMenu attaches the shared Quit action when this bar becomes active.
+        let quit = NSMenuItem::new(thread);
+        app.addItem(&quit);
         let file = add_submenu("Tệp");
         add(&file, "Mở tài liệu dàn trang…", "o", 2);
         add(&file, "Mở ảnh hoặc PSD…", "", 3);
@@ -430,6 +463,40 @@ pub fn choose_editor_command(menu_title: &str, item_title: &str) -> Result<(), S
         .find(|&index| submenu.itemAtIndex(index).is_some_and(|item| item.title().to_string() == item_title))
         .ok_or_else(|| format!("Missing {item_title} in {menu_title}"))?;
     submenu.performActionForItemAtIndex(index);
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+pub fn verify_studio_quit() -> Result<(), String> {
+    let thread = MainThreadMarker::new().ok_or("Menu test must run on the main thread")?;
+    let menu = NSApplication::sharedApplication(thread).mainMenu()
+        .and_then(|bar| bar.itemAtIndex(0)?.submenu())
+        .ok_or("No Studio application menu")?;
+    let quit = menu.itemWithTag(QUIT_TAG).ok_or("Studio Quit is missing")?;
+    if !quit.isEnabled() || &*quit.keyEquivalent() != ns_string!("q")
+        || quit.keyEquivalentModifierMask() != NSEventModifierFlags::Command
+        || quit.action() != Some(sel!(chooseStudioWorkspaceCommand:))
+    {
+        return Err("Studio Quit is not bound to Cmd+Q".into());
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+pub fn press_studio_quit() -> Result<(), String> {
+    use objc2_app_kit::{NSEvent, NSEventType};
+    use objc2_foundation::NSPoint;
+
+    let thread = MainThreadMarker::new().ok_or("Menu test must run on the main thread")?;
+    let menu = NSApplication::sharedApplication(thread).mainMenu().ok_or("No Studio menu")?;
+    let key = ns_string!("q");
+    let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        NSEventType::KeyDown, NSPoint::new(0.0, 0.0), NSEventModifierFlags::Command,
+        0.0, 0, None, key, key, false, 12,
+    ).ok_or("Could not create Cmd+Q event")?;
+    if !menu.performKeyEquivalent(&event) {
+        return Err("AppKit did not handle Cmd+Q".into());
+    }
     Ok(())
 }
 
